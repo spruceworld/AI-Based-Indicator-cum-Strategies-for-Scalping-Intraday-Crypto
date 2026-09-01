@@ -1,359 +1,1184 @@
 //@version=6
-strategy(
-     title="Aarit 1 Pro — Multi-Confluence Strategy",
-     shorttitle="Aarit1-Pro",
-     overlay=false,
-     format=format.price,
-     precision=2,
-     initial_capital=10000,
-     currency=currency.USD,
-     default_qty_type=strategy.fixed,
-     default_qty_value=1,
-     commission_type=strategy.commission.percent,
-     commission_value=0.05,
-     slippage=2,
-     pyramiding=0,
-     calc_on_every_tick=false,
-     process_orders_on_close=true)
-
 // =====================================================================================
-//  AARIT 1 PRO — RSI/BB + KST + Stochastic confluence, with trend/volume filters,
-//  ATR-based risk management, and webhook-ready automation alerts.
+//  AARIT 1 PRO X  —  ADAPTIVE MULTI-CONFLUENCE QUANT ENGINE
+//  Pine Script v6 | Strategy | Non-repainting | Webhook-ready
+//  -----------------------------------------------------------------------------------
+//  Six independent analytical layers feed one weighted confluence score:
+//    1. Oscillator stack — adaptive RSI + Bollinger-on-RSI, KST momentum, Stochastic
+//    2. Trend layer      — EMA ribbon, Supertrend, VWAP, linear-regression slope
+//    3. Regime layer     — ADX, Kaufman Efficiency Ratio, Choppiness, ATR percentile
+//    4. Structure layer  — swing pivots, break of structure, HH/HL/LH/LL
+//    5. Volume layer     — relative volume, OBV slope, Money Flow Index
+//    6. HTF layer        — higher-timeframe RSI / trend / ADX agreement
 //
-//  Honesty note: no filter combination guarantees a fixed win rate. This script is
-//  built for SIGNAL QUALITY (non-repainting, multi-filter confirmation) and RISK
-//  CONTROL (ATR stop/target sizing tied to account equity) — always backtest and
-//  forward-test on your own instrument/timeframe before trading it live.
+//  Only setups that clear the score threshold AND every hard filter AND the capital
+//  protection layer are allowed to trade.
+//
+//  HONESTY NOTE: no indicator combination guarantees a win rate. This engine optimises
+//  for signal quality (non-repainting, multi-factor confirmation), risk control
+//  (R-based sizing, breakeven, partial take-profit, chandelier trail) and capital
+//  protection (loss breaker, daily loss cap, drawdown kill-switch, equity-curve filter).
+//  Backtest and forward-test on YOUR instrument and timeframe before risking real money.
 // =====================================================================================
 
-// ---------------------------------------------------------------------------- INPUTS -
+strategy(
+     title                   = "Aarit 1 Pro X — Adaptive Multi-Confluence Quant Engine",
+     shorttitle              = "Aarit1-ProX",
+     overlay                 = false,
+     format                  = format.price,
+     precision               = 2,
+     initial_capital         = 10000,
+     currency                = currency.USD,
+     default_qty_type        = strategy.fixed,
+     default_qty_value       = 1,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.05,
+     slippage                = 2,
+     pyramiding              = 0,
+     calc_on_every_tick      = false,
+     process_orders_on_close = true,
+     close_entries_rule      = "ANY",
+     max_labels_count        = 500,
+     max_lines_count         = 500,
+     max_boxes_count         = 500,
+     max_bars_back           = 1000)
 
-grpRSI   = "RSI & Bollinger Bands"
-grpKST   = "KST Momentum"
-grpStoch = "Stochastic"
-grpDiv   = "Divergence"
-grpTrend = "Trend Filter"
-grpFilt  = "Signal Filters"
-grpRisk  = "Risk Management"
-grpAuto  = "Automation / Alerts"
-grpMTF   = "Multi-Timeframe Confirmation"
-grpADX   = "Trend Strength (ADX)"
-grpScore = "Signal Quality Score"
-grpTime  = "Session Filter"
-grpBreak = "Circuit Breaker"
-grpProj  = "Price Projection (statistical estimate — NOT a prediction)"
-grpResp  = "Responsiveness Preset"
+// =====================================================================================
+//  SECTION 0 — INPUT GROUPS
+// =====================================================================================
 
-rsiLengthInput = input.int(14, "RSI Length", minval=1, group=grpRSI)
-rsiSourceInput = input.source(close, "RSI Source", group=grpRSI)
-bbLength       = input.int(20, "BB Length", minval=1, group=grpRSI)
-bbMult         = input.float(2.0, "BB StdDev", minval=0.1, group=grpRSI)
+G_CORE  = "① Core Engine"
+G_OSC   = "② Oscillator Stack"
+G_TREND = "③ Trend & Market Structure"
+G_REG   = "④ Volatility & Regime"
+G_VOL   = "⑤ Volume Analytics"
+G_HTF   = "⑥ Higher-Timeframe Confirmation"
+G_DIV   = "⑦ Divergence Engine"
+G_SCORE = "⑧ Confluence Score Weights"
+G_FILT  = "⑨ Entry Filters"
+G_RISK  = "⑩ Risk & Position Sizing"
+G_EXIT  = "⑪ Exit Management"
+G_PROT  = "⑫ Capital Protection"
+G_TIME  = "⑬ Session & Date Filters"
+G_UI    = "⑭ Dashboard & Visuals"
+G_PROJ  = "⑮ Projection Cone"
+G_ALERT = "⑯ Alerts & Automation"
 
-roclen1 = input.int(10, "ROC 1", minval=1, group=grpKST)
-roclen2 = input.int(15, "ROC 2", minval=1, group=grpKST)
-roclen3 = input.int(20, "ROC 3", minval=1, group=grpKST)
-roclen4 = input.int(15, "ROC 4", minval=1, group=grpKST)
-smalen1 = input.int(10, "SMA 1", minval=1, group=grpKST)
-smalen2 = input.int(10, "SMA 2", minval=1, group=grpKST)
-smalen3 = input.int(10, "SMA 3", minval=1, group=grpKST)
-smalen4 = input.int(15, "SMA 4", minval=1, group=grpKST)
-siglen  = input.int(9,  "Signal Length", minval=1, group=grpKST)
+// ------------------------------------------------------------------------ Core Engine -
 
-periodK      = input.int(14, "%K Length", minval=1, group=grpStoch)
-smoothK      = input.int(1,  "%K Smoothing", minval=1, group=grpStoch)
-periodD      = input.int(3,  "%D Smoothing", minval=1, group=grpStoch)
-stoch_offset = -120
+tradeMode = input.string("Hybrid", "Signal Mode", options = ["Mean Reversion", "Trend Following", "Hybrid"], group = G_CORE,
+     tooltip = "Mean Reversion fades exhaustion. Trend Following buys pullbacks inside a trend. Hybrid lets the regime engine choose per bar.")
+preset = input.string("Balanced", "Responsiveness Preset", options = ["Sniper", "Conservative", "Balanced", "Aggressive", "Scalper", "Custom"], group = G_CORE,
+     tooltip = "Presets trade FREQUENCY against SELECTIVITY. They change how often the engine fires, not how often it is right. Pick Custom to use your own manual values.")
+allowLongs      = input.bool(true, "Allow Longs",  group = G_CORE, inline = "dir")
+allowShorts     = input.bool(true, "Allow Shorts", group = G_CORE, inline = "dir")
+enableAutoTrade = input.bool(true, "Enable Order Execution", group = G_CORE,
+     tooltip = "Off = plot signals and fire alerts only, no simulated orders.")
+confirmedOnly   = input.bool(true, "Act Only on Confirmed Bars", group = G_CORE,
+     tooltip = "Blocks intrabar evaluation. Keep ON for non-repainting behaviour.")
 
-calculateDivergence = input.bool(true, "Calculate RSI Divergence", group=grpDiv)
-lookbackLeft         = input.int(5,  "Pivot Lookback Left",  minval=1, group=grpDiv)
-lookbackRight         = input.int(5,  "Pivot Lookback Right", minval=1, group=grpDiv)
-rangeLower           = input.int(5,  "Min Bars Between Pivots", minval=1, group=grpDiv)
-rangeUpper           = input.int(60, "Max Bars Between Pivots", minval=1, group=grpDiv)
+// ----------------------------------------------------------------------- Oscillators -
 
-useTrendFilter = input.bool(true, "Only Trade With Trend (EMA Filter)", group=grpTrend)
-emaLength      = input.int(200, "Trend EMA Length", minval=1, group=grpTrend)
+rsiLen      = input.int(14, "RSI Length", minval = 2, group = G_OSC, inline = "rsi")
+rsiSrc      = input.source(close, "Source", group = G_OSC, inline = "rsi")
+useAdaptRsi = input.bool(true, "Volatility-Adaptive RSI Blend", group = G_OSC,
+     tooltip = "Blends a fast and a slow RSI using the Kaufman Efficiency Ratio: trending tape leans fast, choppy tape leans slow.")
+rsiFastLen  = input.int(7,  "Fast RSI", minval = 2, group = G_OSC, inline = "arsi")
+rsiSlowLen  = input.int(21, "Slow RSI", minval = 2, group = G_OSC, inline = "arsi")
 
-useVolumeFilter   = input.bool(false, "Require Above-Average Volume", group=grpFilt)
-volMALen          = input.int(20, "Volume MA Length", minval=1, group=grpFilt)
-cooldownBars      = input.int(5, "Minimum Bars Between Trades", minval=0, group=grpFilt)
-requireDivConfirm = input.bool(false, "Require Divergence Confirmation on Signal", group=grpFilt,
-     tooltip="Also requires 'Calculate RSI Divergence' to be enabled above, otherwise no signals will pass.")
+bbLen  = input.int(20, "BB-on-RSI Length", minval = 2, group = G_OSC, inline = "bb")
+bbMult = input.float(2.0, "StdDev", minval = 0.1, step = 0.1, group = G_OSC, inline = "bb")
 
-useRiskMgmt  = input.bool(true, "Enable ATR Stop-Loss / Take-Profit", group=grpRisk)
-atrLength    = input.int(14, "ATR Length", minval=1, group=grpRisk)
-atrMultSL    = input.float(1.5, "ATR Multiplier — Stop Loss", minval=0.1, step=0.1, group=grpRisk)
-atrMultTP    = input.float(3.0, "ATR Multiplier — Take Profit", minval=0.1, step=0.1, group=grpRisk)
-riskPercent  = input.float(1.0, "Risk % of Equity per Trade", minval=0.1, maxval=25, step=0.1, group=grpRisk)
-useTrailStop = input.bool(false, "Also Use Trailing Stop (overrides TP once active)", group=grpRisk)
-trailAtrMult = input.float(1.5, "Trailing Stop ATR Multiplier", minval=0.1, step=0.1, group=grpRisk)
+roc1 = input.int(10, "ROC1", minval = 1, group = G_OSC, inline = "kst1")
+roc2 = input.int(15, "ROC2", minval = 1, group = G_OSC, inline = "kst1")
+roc3 = input.int(20, "ROC3", minval = 1, group = G_OSC, inline = "kst1")
+roc4 = input.int(30, "ROC4", minval = 1, group = G_OSC, inline = "kst1")
+sma1 = input.int(10, "SMA1", minval = 1, group = G_OSC, inline = "kst2")
+sma2 = input.int(10, "SMA2", minval = 1, group = G_OSC, inline = "kst2")
+sma3 = input.int(10, "SMA3", minval = 1, group = G_OSC, inline = "kst2")
+sma4 = input.int(15, "SMA4", minval = 1, group = G_OSC, inline = "kst2")
+kstSigLen  = input.int(9, "KST Signal", minval = 1, group = G_OSC)
+kstRankLen = input.int(250, "KST Normalisation Window", minval = 20, maxval = 900, group = G_OSC)
 
-enableAutoTrading = input.bool(true, "Enable Automated Order Execution", group=grpAuto,
-     tooltip="If off, the script only plots signals and fires alerts — no orders are simulated or placed.")
-longAlertMsg  = input.text_area('{"action":"buy","ticker":"{{ticker}}","price":{{close}}}',  "Long Entry Alert Message (JSON)", group=grpAuto)
-shortAlertMsg = input.text_area('{"action":"sell","ticker":"{{ticker}}","price":{{close}}}', "Short Entry Alert Message (JSON)", group=grpAuto)
-exitAlertMsg  = input.text_area('{"action":"close","ticker":"{{ticker}}","price":{{close}}}', "Exit Alert Message (JSON)", group=grpAuto)
+periodK = input.int(14, "Stoch %K", minval = 1, group = G_OSC, inline = "st")
+smoothK = input.int(3,  "Smooth",   minval = 1, group = G_OSC, inline = "st")
+periodD = input.int(3,  "%D",       minval = 1, group = G_OSC, inline = "st")
+stochLo = input.int(30, "Oversold Below",   minval = 1,  maxval = 50, group = G_OSC, inline = "stl")
+stochHi = input.int(70, "Overbought Above", minval = 50, maxval = 99, group = G_OSC, inline = "stl")
 
-// --- New: Multi-timeframe RSI confirmation ---
-useMTF     = input.bool(true, "Require Higher-Timeframe RSI Agreement", group=grpMTF)
-mtfRes     = input.timeframe("240", "Higher Timeframe", group=grpMTF)
-mtfRsiMax  = input.int(55, "HTF RSI Must Be Below (for longs)", minval=1, maxval=99, group=grpMTF)
-mtfRsiMin  = input.int(45, "HTF RSI Must Be Above (for shorts)", minval=1, maxval=99, group=grpMTF)
+// ------------------------------------------------------------- Trend & Structure -
 
-// --- New: ADX trend-strength gate ---
-useADXFilter = input.bool(true, "Require Minimum Trend Strength (ADX)", group=grpADX)
-adxLength    = input.int(14, "ADX Length", minval=1, group=grpADX)
-adxThreshold = input.int(20, "Minimum ADX to Allow Trades", minval=1, group=grpADX)
+useTrendFilter = input.bool(true, "Require Price on Correct Side of Trend EMA", group = G_TREND)
+emaTrendLen = input.int(200, "Trend EMA", minval = 2, maxval = 900, group = G_TREND, inline = "ema")
+emaFastLen  = input.int(21,  "Fast EMA",  minval = 2, group = G_TREND, inline = "ema")
+emaMidLen   = input.int(50,  "Mid EMA",   minval = 2, group = G_TREND, inline = "ema")
+useSupertrend = input.bool(true, "Use Supertrend in Confluence", group = G_TREND)
+stFactor = input.float(3.0, "Supertrend Factor", minval = 0.5, step = 0.1, group = G_TREND, inline = "st2")
+stAtrLen = input.int(10, "ATR Len", minval = 1, group = G_TREND, inline = "st2")
+structLen = input.int(10, "Swing Pivot Length (structure)", minval = 2, group = G_TREND)
+usePullback = input.bool(true, "Trend Mode: Require Pullback to Fast EMA", group = G_TREND)
+pbLookback = input.int(10, "Pullback Lookback", minval = 1, group = G_TREND, inline = "pb")
+pbAtr = input.float(0.75, "Max Distance (ATR)", minval = 0.05, step = 0.05, group = G_TREND, inline = "pb")
+tfRsiMid = input.int(50, "Trend Mode: RSI Cross Level", minval = 10, maxval = 90, group = G_TREND)
 
-// --- New: Signal Quality Score ---
-showScore    = input.bool(true, "Show Signal Quality Score Label", group=grpScore)
-minScoreToFire = input.int(60, "Minimum Score Required to Trade (0-100)", minval=0, maxval=100, group=grpScore,
-     tooltip="Only used when Responsiveness Preset (below) is set to Custom.")
+// ------------------------------------------------------------ Volatility & Regime -
 
-// --- New: Session filter ---
-useSession = input.bool(false, "Only Trade During Session", group=grpTime)
-sessionWin = input.session("0800-1700", "Session Window (exchange time)", group=grpTime)
+atrLen       = input.int(14, "ATR Length", minval = 1, group = G_REG)
+adxLen       = input.int(14, "ADX Length", minval = 1, group = G_REG, inline = "adx")
+adxTrendLvl  = input.float(23, "Trend ADX ≥", minval = 1, step = 0.5, group = G_REG, inline = "adx")
+adxRangeLvl  = input.float(18, "Range Regime ADX <", minval = 1, step = 0.5, group = G_REG)
+useADXFilter = input.bool(true, "Hard Gate: Minimum ADX", group = G_REG, inline = "adxf")
+adxMin       = input.float(18, "Min ADX", minval = 1, step = 0.5, group = G_REG, inline = "adxf")
+erLen        = input.int(20, "Efficiency Ratio Length", minval = 2, group = G_REG, inline = "er")
+erTrendLvl   = input.float(0.35, "Trend ER ≥", minval = 0.01, maxval = 1, step = 0.01, group = G_REG, inline = "er")
+chopLen      = input.int(14, "Choppiness Length", minval = 2, group = G_REG, inline = "ch")
+chopRangeLvl = input.float(61.8, "Range Chop ≥", minval = 1, step = 0.1, group = G_REG, inline = "ch")
+volRankLen   = input.int(250, "Volatility Percentile Window", minval = 20, maxval = 900, group = G_REG)
+useVolRegime = input.bool(true, "Block Trades in Dead / Extreme Volatility", group = G_REG)
+volDeadPct   = input.float(8,  "Dead Below %ile",    minval = 0, maxval = 100, step = 1, group = G_REG, inline = "vr")
+volWildPct   = input.float(96, "Extreme Above %ile", minval = 0, maxval = 100, step = 1, group = G_REG, inline = "vr")
 
-// --- New: Circuit breaker ---
-useCircuitBreaker = input.bool(true, "Enable Consecutive-Loss Circuit Breaker", group=grpBreak)
-maxConsecLosses   = input.int(3, "Pause After N Consecutive Losses", minval=1, group=grpBreak)
+// -------------------------------------------------------------- Volume Analytics -
 
-// --- New: Statistical price projection (linear-regression trend + ATR uncertainty cone) ---
-showProjection = input.bool(true, "Show Projection Cone", group=grpProj,
-     tooltip="Extrapolates recent trend forward with a widening uncertainty band. This is a rough visual estimate, not a forecast — treat it as context, never as a signal.")
-projLen      = input.int(20, "Regression Lookback (bars)", minval=5, group=grpProj)
-projBars     = input.int(15, "Bars Projected Forward", minval=1, maxval=100, group=grpProj)
-projConeMult = input.float(1.0, "Cone Width (ATR multiplier)", minval=0.1, step=0.1, group=grpProj)
+useVolumeFilter = input.bool(false, "Hard Gate: Relative Volume", group = G_VOL, inline = "rv")
+rvolMin   = input.float(1.0, "RVOL ≥", minval = 0.1, step = 0.05, group = G_VOL, inline = "rv")
+volMALen  = input.int(20, "Volume MA Length", minval = 1, group = G_VOL)
+obvSmooth = input.int(21, "OBV Slope Smoothing", minval = 2, group = G_VOL)
+mfiLen    = input.int(14, "Money Flow Index Length", minval = 2, group = G_VOL)
 
-// --- New: Responsiveness preset (trades signal FREQUENCY against SELECTIVITY — not accuracy) ---
-responsivenessPreset = input.string("Balanced", "Preset", options=["Conservative", "Balanced", "Aggressive", "Custom (use manual values above)"], group=grpResp,
-     tooltip="Conservative = fewer, higher-scoring signals. Aggressive = more frequent, lower-bar signals. This changes how often the script fires, not how often it's right.")
+// ------------------------------------------------------ Higher-Timeframe Confirm -
 
-// ------------------------------------------------------------------------- RSI + BB -
+useMTF         = input.bool(true, "Require Higher-Timeframe Agreement", group = G_HTF)
+htfRes         = input.timeframe("240", "Higher Timeframe", group = G_HTF)
+htfUseClosed   = input.bool(true, "Use Last CLOSED HTF Bar (no repaint)", group = G_HTF,
+     tooltip = "ON = strictly non-repainting, at the cost of one HTF bar of lag. OFF = uses the developing HTF bar, which can change until that bar closes.")
+htfEmaLen      = input.int(50, "HTF Trend EMA", minval = 2, group = G_HTF)
+htfRsiMaxLong  = input.int(62, "HTF RSI Below (longs)", minval = 1, maxval = 99, group = G_HTF, inline = "hr")
+htfRsiMinShort = input.int(38, "Above (shorts)", minval = 1, maxval = 99, group = G_HTF, inline = "hr")
+htfRequireTrend = input.bool(true, "Also Require HTF Trend Direction Match", group = G_HTF)
 
-change = ta.change(rsiSourceInput)
-up     = ta.rma(math.max(change, 0), rsiLengthInput)
-down   = ta.rma(-math.min(change, 0), rsiLengthInput)
-rsi    = down == 0 ? 100 : up == 0 ? 0 : 100 - (100 / (1 + up / down))
+// ----------------------------------------------------------------- Divergence -
 
-bbBasis = ta.sma(rsi, bbLength)
-bbDev   = bbMult * ta.stdev(rsi, bbLength)
+useDivergence = input.bool(true, "Calculate RSI Divergence", group = G_DIV)
+useHiddenDiv  = input.bool(true, "Also Detect Hidden Divergence", group = G_DIV)
+divLeft    = input.int(5, "Pivot Left",  minval = 1, group = G_DIV, inline = "dv")
+divRight   = input.int(5, "Pivot Right", minval = 1, group = G_DIV, inline = "dv")
+divRangeLo = input.int(5,  "Min Bars Between Pivots", minval = 1, group = G_DIV, inline = "dr")
+divRangeHi = input.int(60, "Max", minval = 1, group = G_DIV, inline = "dr")
+requireDivConfirm = input.bool(false, "Hard Gate: Require Divergence on Signal", group = G_DIV)
+divValidBars = input.int(8, "Divergence Stays Valid For (bars)", minval = 1, group = G_DIV)
+
+// -------------------------------------------------------- Confluence Score Weights -
+
+wTrend   = input.float(2.0, "Trend Alignment",      minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wHTF     = input.float(1.5, "HTF Agreement",        minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wADX     = input.float(1.5, "Trend Strength (ADX)", minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wMomo    = input.float(1.5, "Momentum (KST)",       minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wVol     = input.float(1.0, "Volume Confirmation",  minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wDiv     = input.float(1.0, "Divergence",           minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wStruct  = input.float(1.5, "Market Structure",     minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wRegime  = input.float(1.0, "Regime Suitability",   minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wStretch = input.float(1.0, "Location / Stretch",   minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+wER      = input.float(1.0, "Efficiency Ratio",     minval = 0, maxval = 10, step = 0.5, group = G_SCORE)
+minScoreManual = input.int(60, "Minimum Score to Trade (Custom preset)", minval = 0, maxval = 100, group = G_SCORE)
+
+// ------------------------------------------------------------------ Entry Filters -
+
+cooldownManual = input.int(5, "Minimum Bars Between Entries (Custom preset)", minval = 0, group = G_FILT)
+useEquityCurve = input.bool(false, "Trade Only When Equity Curve > its MA", group = G_FILT, inline = "eq")
+eqMaLen        = input.int(50, "MA Len", minval = 2, group = G_FILT, inline = "eq")
+maxSpreadAtr   = input.float(0.0, "Skip Bar if Range > N × ATR (0 = off)", minval = 0, step = 0.25, group = G_FILT,
+     tooltip = "Protects against entering on a news candle where real-world slippage would be brutal.")
+
+// ------------------------------------------------------------ Risk & Position Size -
+
+sizingMode  = input.string("Risk % of Equity", "Position Sizing", options = ["Risk % of Equity", "Fixed Contracts", "% of Equity", "Volatility Target"], group = G_RISK)
+riskPercent = input.float(1.0, "Risk % per Trade", minval = 0.01, maxval = 25, step = 0.05, group = G_RISK)
+fixedQty    = input.float(1.0, "Fixed Contracts", minval = 0.000001, step = 0.1, group = G_RISK)
+eqPct       = input.float(25.0, "% of Equity Notional", minval = 0.1, maxval = 100, step = 0.5, group = G_RISK)
+volTargetPct= input.float(1.0, "Volatility Target % (1 ATR = N% of equity)", minval = 0.01, step = 0.05, group = G_RISK)
+maxLeverage = input.float(1.0, "Max Leverage Cap", minval = 0.01, step = 0.1, group = G_RISK,
+     tooltip = "Hard cap on notional divided by equity. Prevents unrealistic backtest sizing.")
+roundUnits  = input.bool(false, "Round Quantity to Whole Units", group = G_RISK,
+     tooltip = "ON for stocks and futures. OFF for crypto and forex.")
+stopMethod  = input.string("ATR", "Stop-Loss Method", options = ["ATR", "Swing Structure", "Chandelier", "Percent", "Supertrend"], group = G_RISK)
+atrMultSL   = input.float(1.8, "ATR × for Stop", minval = 0.1, step = 0.1, group = G_RISK)
+swingStopLen= input.int(14, "Swing Lookback for Stop", minval = 2, group = G_RISK)
+stopPct     = input.float(1.5, "Percent Stop %", minval = 0.05, step = 0.05, group = G_RISK)
+stopPadAtr  = input.float(0.15, "Stop Padding (ATR)", minval = 0, step = 0.05, group = G_RISK)
+
+// -------------------------------------------------------------- Exit Management -
+
+usePartialTP = input.bool(true, "Scale Out at TP1", group = G_EXIT)
+tp1R   = input.float(1.5, "TP1 at R", minval = 0.1, step = 0.1, group = G_EXIT, inline = "tp1")
+tp1Pct = input.int(50, "% Closed", minval = 1, maxval = 99, group = G_EXIT, inline = "tp1")
+useTP2 = input.bool(true, "Use Final Take-Profit", group = G_EXIT, inline = "tp2")
+tp2R   = input.float(3.0, "TP2 at R", minval = 0.1, step = 0.1, group = G_EXIT, inline = "tp2")
+useBreakeven = input.bool(true, "Move Stop to Breakeven", group = G_EXIT, inline = "be")
+beTrigR   = input.float(1.0, "Trigger at R", minval = 0.1, step = 0.1, group = G_EXIT, inline = "be")
+beOffsetR = input.float(0.05, "Lock In R", minval = 0, step = 0.05, group = G_EXIT, inline = "be")
+useTrail    = input.bool(true, "Chandelier Trailing Stop", group = G_EXIT, inline = "tr")
+trailStartR = input.float(1.5, "Start at R", minval = 0.1, step = 0.1, group = G_EXIT, inline = "tr")
+trailLen    = input.int(14, "Trail Lookback", minval = 2, group = G_EXIT, inline = "tr2")
+trailAtrMult= input.float(2.5, "Trail ATR ×", minval = 0.1, step = 0.1, group = G_EXIT, inline = "tr2")
+useTimeStop  = input.bool(false, "Time Stop — exit after N bars", group = G_EXIT, inline = "ts")
+timeStopBars = input.int(60, "Bars", minval = 1, group = G_EXIT, inline = "ts")
+useOppExit   = input.bool(true, "Exit on Opposite Signal", group = G_EXIT)
+
+// ------------------------------------------------------------ Capital Protection -
+
+useLossBreaker  = input.bool(true, "Consecutive-Loss Circuit Breaker", group = G_PROT, inline = "cb")
+maxConsecLosses = input.int(3, "After N Losses", minval = 1, group = G_PROT, inline = "cb")
+breakerCoolBars = input.int(20, "Pause For (bars)", minval = 1, group = G_PROT)
+useDailyLoss    = input.bool(true, "Daily Loss Cap", group = G_PROT, inline = "dl")
+maxDailyLoss    = input.float(3.0, "Max Daily Loss %", minval = 0.1, step = 0.1, group = G_PROT, inline = "dl")
+useDailyTrades  = input.bool(false, "Daily Trade Cap", group = G_PROT, inline = "dt")
+maxDailyTrades  = input.int(5, "Max Trades / Day", minval = 1, group = G_PROT, inline = "dt")
+useMaxDD = input.bool(true, "Max Drawdown Kill-Switch", group = G_PROT, inline = "dd")
+maxDDPct = input.float(25.0, "Halt Above DD %", minval = 1, step = 0.5, group = G_PROT, inline = "dd")
+
+// ------------------------------------------------------------------- Time Filters -
+
+useSession = input.bool(false, "Restrict to Session", group = G_TIME, inline = "ss")
+sessionWin = input.session("0930-1600", "Window", group = G_TIME, inline = "ss")
+sessionTZ  = input.string("exchange", "Timezone", options = ["exchange", "UTC", "America/New_York", "Europe/London", "Asia/Kolkata", "Asia/Tokyo"], group = G_TIME)
+useDayFilter = input.bool(false, "Weekday Filter", group = G_TIME)
+dMon = input.bool(true, "Mon", group = G_TIME, inline = "wd")
+dTue = input.bool(true, "Tue", group = G_TIME, inline = "wd")
+dWed = input.bool(true, "Wed", group = G_TIME, inline = "wd")
+dThu = input.bool(true, "Thu", group = G_TIME, inline = "wd")
+dFri = input.bool(true, "Fri", group = G_TIME, inline = "wd")
+dSat = input.bool(true, "Sat", group = G_TIME, inline = "we")
+dSun = input.bool(true, "Sun", group = G_TIME, inline = "we")
+useDateRange = input.bool(false, "Backtest Date Range", group = G_TIME)
+startDate = input.time(timestamp("01 Jan 2018 00:00 +0000"), "From", group = G_TIME)
+endDate   = input.time(timestamp("01 Jan 2099 00:00 +0000"), "To", group = G_TIME)
+
+// ------------------------------------------------------------ Dashboard & Visuals -
+
+showDash    = input.bool(true, "Show Analytics Dashboard", group = G_UI)
+dashPos     = input.string("Top Right", "Dashboard Position", options = ["Top Right", "Middle Right", "Bottom Right", "Top Left", "Bottom Left"], group = G_UI)
+dashSize    = input.string("Small", "Text Size", options = ["Tiny", "Small", "Normal"], group = G_UI)
+showFilterPanel = input.bool(true, "Show Filter Status Panel", group = G_UI)
+showScoreLabels = input.bool(true, "Show Score Labels on Signals", group = G_UI)
+showOverlay = input.bool(true, "Draw Price-Chart Overlays", group = G_UI)
+showZones   = input.bool(true, "Shade Regime and Signal Bars", group = G_UI)
+darkText    = input.bool(false, "Light Chart Mode (use dark text)", group = G_UI)
+
+// --------------------------------------------------------------- Projection Cone -
+
+showProjection = input.bool(true, "Show Projection Cone", group = G_PROJ,
+     tooltip = "Extrapolates the recent linear-regression trend forward with a square-root-of-time ATR uncertainty band. Context only. This is NOT a forecast and will often be wrong, especially at regime changes. Never trade it as a signal.")
+projLen      = input.int(50, "Regression Lookback", minval = 5, maxval = 900, group = G_PROJ)
+projBars     = input.int(20, "Bars Forward", minval = 1, maxval = 200, group = G_PROJ)
+projConeMult = input.float(1.0, "Cone Width (ATR ×)", minval = 0.1, step = 0.1, group = G_PROJ)
+
+// --------------------------------------------------------------------- Automation -
+
+useJsonAlerts = input.bool(true, "Rich JSON Webhook Payloads", group = G_ALERT)
+webhookId     = input.string("aarit1prox", "Strategy ID in Payload", group = G_ALERT)
+longAlertMsg  = input.text_area('{"action":"buy","ticker":"{{ticker}}","price":{{close}}}',   "Custom Long Message",  group = G_ALERT)
+shortAlertMsg = input.text_area('{"action":"sell","ticker":"{{ticker}}","price":{{close}}}',  "Custom Short Message", group = G_ALERT)
+exitAlertMsg  = input.text_area('{"action":"close","ticker":"{{ticker}}","price":{{close}}}', "Custom Exit Message",  group = G_ALERT)
+
+// =====================================================================================
+//  SECTION 1 — PRESET RESOLUTION
+// =====================================================================================
+
+effMinScore = preset == "Sniper"       ? 82 :
+     preset == "Conservative" ? 72 :
+     preset == "Balanced"     ? 60 :
+     preset == "Aggressive"   ? 48 :
+     preset == "Scalper"      ? 40 : minScoreManual
+
+effCooldown = preset == "Sniper"       ? 25 :
+     preset == "Conservative" ? 12 :
+     preset == "Balanced"     ? 5  :
+     preset == "Aggressive"   ? 2  :
+     preset == "Scalper"      ? 1  : cooldownManual
+
+effRiskScalar = preset == "Sniper"       ? 1.25 :
+     preset == "Conservative" ? 1.10 :
+     preset == "Aggressive"   ? 0.90 :
+     preset == "Scalper"      ? 0.70 : 1.0
+
+// =====================================================================================
+//  SECTION 2 — HELPER FUNCTIONS
+// =====================================================================================
+
+f_div(float a, float b) => not na(a) and not na(b) and b != 0 ? a / b : 0.0
+f_clamp(float v, float lo, float hi) => na(v) ? lo : math.max(lo, math.min(hi, v))
+f_norm(float v, float lo, float hi) => hi == lo ? 0.0 : f_clamp((v - lo) / (hi - lo), 0.0, 1.0)
+
+// Manual RSI so the identical expression can be reused inside request.security().
+f_rsi(float src, simple int len) =>
+    float chg = ta.change(src)
+    float upv = ta.rma(math.max(chg, 0), len)
+    float dnv = ta.rma(-math.min(chg, 0), len)
+    dnv == 0 ? 100.0 : upv == 0 ? 0.0 : 100.0 - (100.0 / (1.0 + upv / dnv))
+
+f_smaroc(simple int rLen, simple int sLen) => ta.sma(ta.roc(close, rLen), sLen)
+
+f_txtSize(string s) => s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
+
+f_dashPos(string s) =>
+    s == "Top Right" ? position.top_right :
+     s == "Middle Right" ? position.middle_right :
+     s == "Bottom Right" ? position.bottom_right :
+     s == "Top Left" ? position.top_left : position.bottom_left
+
+f_light(bool ok) => ok ? "✔" : "✖"
+f_lightCol(bool ok) => ok ? color.new(color.lime, 0) : color.new(color.red, 0)
+
+// =====================================================================================
+//  SECTION 3 — VOLATILITY, REGIME AND TREND CORE
+//  Every ta.* call sits at global scope so it evaluates on every bar. That is what
+//  keeps the engine deterministic and non-repainting.
+// =====================================================================================
+
+atrVal  = ta.atr(atrLen)
+atrPct  = f_div(atrVal, close) * 100.0
+atrRank = ta.percentrank(atrPct, volRankLen)
+
+// Kaufman Efficiency Ratio: net directional travel divided by total path length.
+netMove = math.abs(close - close[erLen])
+pathLen = math.sum(math.abs(ta.change(close)), erLen)
+er      = f_clamp(f_div(netMove, pathLen), 0.0, 1.0)
+
+// Choppiness Index: 100 = pure noise, 0 = pure trend.
+chopNum = math.sum(ta.tr(true), chopLen)
+chopDen = ta.highest(high, chopLen) - ta.lowest(low, chopLen)
+chopIdx = chopDen > 0 and chopLen > 1 ? 100.0 * math.log10(f_div(chopNum, chopDen)) / math.log10(chopLen) : 50.0
+
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+adxRising = adxVal > adxVal[1]
+diBull    = diPlus > diMinus
+
+emaTrend = ta.ema(close, emaTrendLen)
+emaFast  = ta.ema(close, emaFastLen)
+emaMid   = ta.ema(close, emaMidLen)
+ribbonUp   = emaFast > emaMid and emaMid > emaTrend
+ribbonDown = emaFast < emaMid and emaMid < emaTrend
+
+[stLine, stDir] = ta.supertrend(stFactor, stAtrLen)
+stBull = stDir < 0
+stBear = stDir > 0
+
+vwapVal = ta.vwap(hlc3)
+vwapDev = f_div(close - nz(vwapVal, close), atrVal)
+
+regime = adxVal >= adxTrendLvl and er >= erTrendLvl ? "TREND" :
+     (chopIdx >= chopRangeLvl or adxVal < adxRangeLvl) ? "RANGE" : "TRANSITION"
+
+volState = atrRank >= volWildPct ? "EXTREME" :
+     atrRank >= 70 ? "HIGH" :
+     atrRank <= volDeadPct ? "DEAD" : "NORMAL"
+
+volRegimeOk = not useVolRegime or (atrRank > volDeadPct and atrRank < volWildPct)
+
+// =====================================================================================
+//  SECTION 4 — OSCILLATOR STACK
+// =====================================================================================
+
+rsiStd  = f_rsi(rsiSrc, rsiLen)
+rsiFast = f_rsi(rsiSrc, rsiFastLen)
+rsiSlow = f_rsi(rsiSrc, rsiSlowLen)
+// Efficiency-ratio weighted blend: trending tape leans fast, choppy tape leans slow.
+rsi = useAdaptRsi ? (er * rsiFast + (1.0 - er) * rsiSlow) : rsiStd
+
+bbBasis = ta.sma(rsi, bbLen)
+bbDev   = bbMult * ta.stdev(rsi, bbLen)
 bbUpper = bbBasis + bbDev
 bbLower = bbBasis - bbDev
 
-// ------------------------------------------------------------------------------ KST -
+kstRaw = f_smaroc(roc1, sma1) + 2.0 * f_smaroc(roc2, sma2) + 3.0 * f_smaroc(roc3, sma3) + 4.0 * f_smaroc(roc4, sma4)
+kstSig = ta.sma(kstRaw, kstSigLen)
+kstDelta   = kstRaw - kstSig
+kstDeltaSd = ta.stdev(kstDelta, 50)
+kstUp   = ta.crossover(kstRaw, kstSig)
+kstDown = ta.crossunder(kstRaw, kstSig)
 
-smaroc(rocLen, smaLen) => ta.sma(ta.roc(close, rocLen), smaLen)
+rawK = ta.sma(ta.stoch(close, high, low, periodK), smoothK)
+rawD = ta.sma(rawK, periodD)
 
-raw_kst = smaroc(roclen1, smalen1) + 2 * smaroc(roclen2, smalen2) + 3 * smaroc(roclen3, smalen3) + 4 * smaroc(roclen4, smalen4)
-raw_sig = ta.sma(raw_kst, siglen)
-kst = raw_kst + 50
-sig = raw_sig + 50
+volMA     = ta.sma(volume, volMALen)
+hasVolume = not na(volMA) and volMA > 0
+rvol      = hasVolume ? f_div(volume, volMA) : 1.0
+obvSlope  = ta.change(ta.ema(ta.obv, obvSmooth), 3)
+mfiVal    = hasVolume ? ta.mfi(hlc3, mfiLen) : 50.0
+volOk     = not useVolumeFilter or not hasVolume or rvol >= rvolMin
 
-// -------------------------------------------------------------------------- Stochastic -
+// =====================================================================================
+//  SECTION 5 — HIGHER-TIMEFRAME ENGINE (one request.security call, six values)
+// =====================================================================================
 
-raw_k = ta.sma(ta.stoch(close, high, low, periodK), smoothK)
-raw_d = ta.sma(raw_k, periodD)
-k = raw_k + stoch_offset
-d = raw_d + stoch_offset
+f_htfBundle() =>
+    float hr = f_rsi(close, rsiLen)
+    float he = ta.ema(close, htfEmaLen)
+    float hd = close > he ? 1.0 : -1.0
+    [hdp, hdm, ha] = ta.dmi(adxLen, adxLen)
+    [hr, nz(hr[1], hr), hd, nz(hd[1], hd), ha, nz(ha[1], ha)]
 
-// --------------------------------------------------------------------------- Trend/Vol -
+[htfRsiLive, htfRsiPrev, htfDirLive, htfDirPrev, htfAdxLive, htfAdxPrev] =
+     request.security(syminfo.tickerid, htfRes, f_htfBundle(), lookahead = barmerge.lookahead_off)
 
-trendEma     = ta.ema(close, emaLength)
-trendOkLong  = not useTrendFilter or close > trendEma
-trendOkShort = not useTrendFilter or close < trendEma
-volOk        = not useVolumeFilter or volume > ta.sma(volume, volMALen)
+htfRsi = htfUseClosed ? htfRsiPrev : htfRsiLive
+htfDir = htfUseClosed ? htfDirPrev : htfDirLive
+htfAdx = htfUseClosed ? htfAdxPrev : htfAdxLive
+htfTrendUp   = htfDir > 0
+htfTrendDown = htfDir < 0
 
-// --- New: Higher-timeframe RSI confirmation (one security call, reused for both directions) ---
-htfRsi = request.security(syminfo.tickerid, mtfRes, rsi, lookahead=barmerge.lookahead_off)
-mtfOkLong  = not useMTF or htfRsi <= mtfRsiMax
-mtfOkShort = not useMTF or htfRsi >= mtfRsiMin
+mtfOkLong  = not useMTF or (htfRsi <= htfRsiMaxLong  and (not htfRequireTrend or htfTrendUp))
+mtfOkShort = not useMTF or (htfRsi >= htfRsiMinShort and (not htfRequireTrend or htfTrendDown))
 
-// --- New: ADX trend-strength gate (single ta.dmi call) ---
-[diPlus, diMinus, adxVal] = ta.dmi(adxLength, adxLength)
-adxOk = not useADXFilter or adxVal >= adxThreshold
+// =====================================================================================
+//  SECTION 6 — MARKET STRUCTURE
+// =====================================================================================
 
-// --- New: Session filter ---
-inSession = not useSession or not na(time(timeframe.period, sessionWin))
+phRaw = ta.pivothigh(high, structLen, structLen)
+plRaw = ta.pivotlow(low, structLen, structLen)
 
-// ----------------------------------------------------------------------------- Signals -
+var float lastSwingHigh = na
+var float prevSwingHigh = na
+var float lastSwingLow  = na
+var float prevSwingLow  = na
 
-bullish_squeeze = (rsi < bbLower) and ta.crossover(kst, sig)
-bearish_squeeze = (rsi > bbUpper) and ta.crossunder(kst, sig)
+if not na(phRaw)
+    prevSwingHigh := lastSwingHigh
+    lastSwingHigh := phRaw
+if not na(plRaw)
+    prevSwingLow := lastSwingLow
+    lastSwingLow := plRaw
 
-strong_buy_raw  = bullish_squeeze and (raw_k < 30)
-strong_sell_raw = bearish_squeeze and (raw_k > 70)
+higherHigh = not na(lastSwingHigh) and not na(prevSwingHigh) and lastSwingHigh > prevSwingHigh
+higherLow  = not na(lastSwingLow)  and not na(prevSwingLow)  and lastSwingLow  > prevSwingLow
+lowerHigh  = not na(lastSwingHigh) and not na(prevSwingHigh) and lastSwingHigh < prevSwingHigh
+lowerLow   = not na(lastSwingLow)  and not na(prevSwingLow)  and lastSwingLow  < prevSwingLow
 
-// --------------------------------------------------------------------------- Divergence -
+bosUp   = not na(lastSwingHigh) and ta.crossover(close, lastSwingHigh)
+bosDown = not na(lastSwingLow)  and ta.crossunder(close, lastSwingLow)
 
-_inRange(series bool cond) =>
-    bars = ta.barssince(cond)
-    rangeLower <= bars and bars <= rangeUpper
+structBull = (higherHigh and higherLow) or (not na(lastSwingHigh) and close > lastSwingHigh)
+structBear = (lowerHigh and lowerLow)   or (not na(lastSwingLow)  and close < lastSwingLow)
 
-plFound  = not na(ta.pivotlow(rsi, lookbackLeft, lookbackRight))
-rsiHL    = rsi[lookbackRight] > ta.valuewhen(plFound, rsi[lookbackRight], 1) and _inRange(plFound)
-priceLL  = low[lookbackRight] < ta.valuewhen(plFound, low[lookbackRight], 1)
-bullCond = calculateDivergence and priceLL and rsiHL and plFound
+// =====================================================================================
+//  SECTION 7 — DIVERGENCE ENGINE (regular + hidden)
+//  Range checks use plFound[1] / phFound[1] so the distance is measured to the PREVIOUS
+//  pivot. Measuring against the current pivot always yields zero and silently kills
+//  every divergence — a subtle bug worth knowing about.
+// =====================================================================================
 
-phFound  = not na(ta.pivothigh(rsi, lookbackLeft, lookbackRight))
-rsiLH    = rsi[lookbackRight] < ta.valuewhen(phFound, rsi[lookbackRight], 1) and _inRange(phFound)
-priceHH  = high[lookbackRight] > ta.valuewhen(phFound, high[lookbackRight], 1)
-bearCond = calculateDivergence and priceHH and rsiLH and phFound
+plFound = not na(ta.pivotlow(rsi, divLeft, divRight))
+phFound = not na(ta.pivothigh(rsi, divLeft, divRight))
 
-recentBullDiv = requireDivConfirm and ta.barssince(bullCond) <= lookbackRight
-recentBearDiv = requireDivConfirm and ta.barssince(bearCond) <= lookbackRight
+barsSincePL = ta.barssince(plFound[1])
+barsSincePH = ta.barssince(phFound[1])
+inRangePL = not na(barsSincePL) and barsSincePL >= divRangeLo and barsSincePL <= divRangeHi
+inRangePH = not na(barsSincePH) and barsSincePH >= divRangeLo and barsSincePH <= divRangeHi
 
-// ------------------------------------------------------------------ Responsiveness Preset -
+rsiPiv     = rsi[divRight]
+prevRsiPL  = ta.valuewhen(plFound, rsi[divRight], 1)
+prevRsiPH  = ta.valuewhen(phFound, rsi[divRight], 1)
+prevLowPx  = ta.valuewhen(plFound, low[divRight], 1)
+prevHighPx = ta.valuewhen(phFound, high[divRight], 1)
 
-effMinScore = responsivenessPreset == "Conservative" ? 75 :
-     responsivenessPreset == "Balanced" ? 60 :
-     responsivenessPreset == "Aggressive" ? 45 : minScoreToFire
+// Regular bullish: price makes a lower low, RSI makes a higher low.
+bullDiv = useDivergence and plFound and inRangePL and low[divRight] < prevLowPx and rsiPiv > prevRsiPL
+// Regular bearish: price makes a higher high, RSI makes a lower high.
+bearDiv = useDivergence and phFound and inRangePH and high[divRight] > prevHighPx and rsiPiv < prevRsiPH
+// Hidden bullish (continuation): price higher low, RSI lower low.
+hidBull = useDivergence and useHiddenDiv and plFound and inRangePL and low[divRight] > prevLowPx and rsiPiv < prevRsiPL
+// Hidden bearish (continuation): price lower high, RSI higher high.
+hidBear = useDivergence and useHiddenDiv and phFound and inRangePH and high[divRight] < prevHighPx and rsiPiv > prevRsiPH
 
-effCooldown = responsivenessPreset == "Conservative" ? 10 :
-     responsivenessPreset == "Balanced" ? 5 :
-     responsivenessPreset == "Aggressive" ? 2 : cooldownBars
+bsBull = ta.barssince(bullDiv)
+bsBear = ta.barssince(bearDiv)
+bsHidB = ta.barssince(hidBull)
+bsHidS = ta.barssince(hidBear)
+recentBullDiv = not na(bsBull) and bsBull <= divValidBars
+recentBearDiv = not na(bsBear) and bsBear <= divValidBars
+recentHidBull = not na(bsHidB) and bsHidB <= divValidBars
+recentHidBear = not na(bsHidS) and bsHidS <= divValidBars
 
-// ------------------------------------------------------------------------- Cooldown -
+// =====================================================================================
+//  SECTION 8 — RAW SETUP DETECTION
+// =====================================================================================
 
-var int lastEntryBar = na
+distToFastLow  = math.abs(low - emaFast)
+distToFastHigh = math.abs(high - emaFast)
+pbLongOk  = not usePullback or ta.lowest(distToFastLow, pbLookback)  <= pbAtr * atrVal
+pbShortOk = not usePullback or ta.lowest(distToFastHigh, pbLookback) <= pbAtr * atrVal
+
+// Mean reversion: stretched oscillator + momentum flip + stochastic extreme.
+mrBuyRaw  = rsi < bbLower and kstUp   and rawK < stochLo
+mrSellRaw = rsi > bbUpper and kstDown and rawK > stochHi
+
+// Trend continuation: aligned trend + pullback + momentum resumption.
+rsiCrossUp   = ta.crossover(rsi, tfRsiMid)
+rsiCrossDown = ta.crossunder(rsi, tfRsiMid)
+tfBuyRaw  = (not useSupertrend or stBull) and close > emaTrend and pbLongOk  and rsiCrossUp   and kstRaw > kstSig
+tfSellRaw = (not useSupertrend or stBear) and close < emaTrend and pbShortOk and rsiCrossDown and kstRaw < kstSig
+
+mrActive = tradeMode == "Mean Reversion"  or (tradeMode == "Hybrid" and regime != "TREND")
+tfActive = tradeMode == "Trend Following" or (tradeMode == "Hybrid" and regime == "TREND")
+
+buyRaw  = (mrActive and mrBuyRaw)  or (tfActive and tfBuyRaw)
+sellRaw = (mrActive and mrSellRaw) or (tfActive and tfSellRaw)
+
+setupType = (mrActive and mrBuyRaw)  ? "MR-LONG"  :
+     (tfActive and tfBuyRaw)  ? "TF-LONG"  :
+     (mrActive and mrSellRaw) ? "MR-SHORT" :
+     (tfActive and tfSellRaw) ? "TF-SHORT" : "—"
+
+// =====================================================================================
+//  SECTION 9 — WEIGHTED CONFLUENCE SCORE (continuous 0..1 components)
+// =====================================================================================
+
+wSum  = wTrend + wHTF + wADX + wMomo + wVol + wDiv + wStruct + wRegime + wStretch + wER
+wSafe = wSum <= 0 ? 1.0 : wSum
+
+sTrendL = (close > emaTrend ? 0.4 : 0.0) + (ribbonUp   ? 0.3 : 0.0) + (stBull ? 0.3 : 0.0)
+sTrendS = (close < emaTrend ? 0.4 : 0.0) + (ribbonDown ? 0.3 : 0.0) + (stBear ? 0.3 : 0.0)
+
+sHtfL = (htfRsi <= htfRsiMaxLong  ? 0.4 : 0.0) + (htfTrendUp   ? 0.4 : 0.0) + f_norm(htfAdx, 15, 35) * 0.2
+sHtfS = (htfRsi >= htfRsiMinShort ? 0.4 : 0.0) + (htfTrendDown ? 0.4 : 0.0) + f_norm(htfAdx, 15, 35) * 0.2
+
+sAdx = f_norm(adxVal, adxRangeLvl, adxTrendLvl * 2.0) * (adxRising ? 1.0 : 0.8)
+
+kstZ   = kstDeltaSd > 0 ? kstDelta / kstDeltaSd : 0.0
+sMomoL = f_norm(kstZ, -0.5, 2.0)
+sMomoS = f_norm(-kstZ, -0.5, 2.0)
+
+sVolL = f_norm(rvol, 0.7, 1.8) * 0.5 + (obvSlope > 0 ? 0.25 : 0.0) + (mfiVal < 45 ? 0.25 : 0.0)
+sVolS = f_norm(rvol, 0.7, 1.8) * 0.5 + (obvSlope < 0 ? 0.25 : 0.0) + (mfiVal > 55 ? 0.25 : 0.0)
+
+sDivL = recentBullDiv ? 1.0 : recentHidBull ? 0.6 : 0.0
+sDivS = recentBearDiv ? 1.0 : recentHidBear ? 0.6 : 0.0
+
+sStructL = (structBull ? 0.45 : 0.0) + (higherLow ? 0.25 : 0.0) + (bosUp   ? 0.15 : 0.0) + (diBull      ? 0.15 : 0.0)
+sStructS = (structBear ? 0.45 : 0.0) + (lowerHigh ? 0.25 : 0.0) + (bosDown ? 0.15 : 0.0) + (not diBull  ? 0.15 : 0.0)
+
+sRegime = (tfActive and regime == "TREND") ? 1.0 : (mrActive and regime == "RANGE") ? 1.0 : 0.5
+
+pullbackTight = f_norm(1.0 - math.abs(f_div(close - emaFast, atrVal)), 0.0, 1.0)
+sStretchL = (mrActive and regime != "TREND") ? f_norm(-vwapDev, 0.0, 2.0) : pullbackTight
+sStretchS = (mrActive and regime != "TREND") ? f_norm(vwapDev, 0.0, 2.0)  : pullbackTight
+
+sEr = tfActive ? f_norm(er, 0.15, 0.6) : f_norm(0.6 - er, 0.0, 0.45)
+
+buyScore = int(math.round(100.0 * (
+     wTrend * f_clamp(sTrendL, 0, 1) + wHTF * f_clamp(sHtfL, 0, 1) + wADX * sAdx +
+     wMomo * sMomoL + wVol * f_clamp(sVolL, 0, 1) + wDiv * sDivL +
+     wStruct * f_clamp(sStructL, 0, 1) + wRegime * sRegime + wStretch * sStretchL + wER * sEr) / wSafe))
+
+sellScore = int(math.round(100.0 * (
+     wTrend * f_clamp(sTrendS, 0, 1) + wHTF * f_clamp(sHtfS, 0, 1) + wADX * sAdx +
+     wMomo * sMomoS + wVol * f_clamp(sVolS, 0, 1) + wDiv * sDivS +
+     wStruct * f_clamp(sStructS, 0, 1) + wRegime * sRegime + wStretch * sStretchS + wER * sEr) / wSafe))
+
+// =====================================================================================
+//  SECTION 10 — FILTERS, GATES AND CAPITAL PROTECTION STATE
+// =====================================================================================
+
+trendOkLong  = not useTrendFilter or close > emaTrend
+trendOkShort = not useTrendFilter or close < emaTrend
+adxOk = not useADXFilter or adxVal >= adxMin
+
+tzUse     = sessionTZ == "exchange" ? syminfo.timezone : sessionTZ
+inSession = not useSession or not na(time(timeframe.period, sessionWin, tzUse))
+dowNow    = dayofweek(time, tzUse)
+dayOk = not useDayFilter or
+     (dowNow == dayofweek.monday and dMon) or (dowNow == dayofweek.tuesday and dTue) or
+     (dowNow == dayofweek.wednesday and dWed) or (dowNow == dayofweek.thursday and dThu) or
+     (dowNow == dayofweek.friday and dFri) or (dowNow == dayofweek.saturday and dSat) or
+     (dowNow == dayofweek.sunday and dSun)
+dateOk = not useDateRange or (time >= startDate and time <= endDate)
+
+barRangeAtr = f_div(high - low, atrVal)
+spreadOk = maxSpreadAtr <= 0 or barRangeAtr <= maxSpreadAtr
+
+var int   lastEntryBar = na
+var int   consecLosses = 0
+var int   breakerBar   = na
+var int   procTrades   = 0
+var float openRiskUnit = na
+var float dayStartEq   = na
+var int   tradesToday  = 0
+
 cooldownOk = na(lastEntryBar) or (bar_index - lastEntryBar) >= effCooldown
 
-// ------------------------------------------------------------------- Circuit Breaker -
+newDay = timeframe.change("D")
+if newDay or na(dayStartEq)
+    dayStartEq  := strategy.equity
+    tradesToday := 0
 
-var int consecLosses = 0
-if ta.change(strategy.closedtrades) != 0
-    lastProfit = strategy.closedtrades.profit(strategy.closedtrades - 1)
-    consecLosses := lastProfit < 0 ? consecLosses + 1 : 0
+dailyPnlPct  = na(dayStartEq) or dayStartEq <= 0 ? 0.0 : (strategy.equity - dayStartEq) / dayStartEq * 100.0
+dailyLossOk  = not useDailyLoss or dailyPnlPct > -maxDailyLoss
+dailyCountOk = not useDailyTrades or tradesToday < maxDailyTrades
 
-breakerOk = not useCircuitBreaker or consecLosses < maxConsecLosses
+var float peakEq = na
+peakEq := na(peakEq) ? strategy.equity : math.max(peakEq, strategy.equity)
+ddPct = na(peakEq) or peakEq <= 0 ? 0.0 : (peakEq - strategy.equity) / peakEq * 100.0
+ddOk  = not useMaxDD or ddPct < maxDDPct
 
-// --------------------------------------------------------------- Signal Quality Score -
-// Weighted 0-100 composite: confluence(40) + trend(20) + MTF(15) + ADX(15) + volume(10)
+eqMA     = ta.sma(strategy.equity, eqMaLen)
+equityOk = not useEquityCurve or na(eqMA) or strategy.equity >= eqMA
 
-f_score(baseHit, trendHit, mtfHit, adxHit, volHit) =>
-    (baseHit ? 40 : 0) + (trendHit ? 20 : 0) + (mtfHit ? 15 : 0) + (adxHit ? 15 : 0) + (volHit ? 10 : 0)
+divGateLong  = not requireDivConfirm or recentBullDiv or recentHidBull
+divGateShort = not requireDivConfirm or recentBearDiv or recentHidBear
 
-buyScore  = f_score(strong_buy_raw,  trendOkLong,  mtfOkLong,  adxOk, volOk)
-sellScore = f_score(strong_sell_raw, trendOkShort, mtfOkShort, adxOk, volOk)
+barOk = not confirmedOnly or barstate.isconfirmed
 
-// ------------------------------------------------------------------- Final Signal Logic -
+// =====================================================================================
+//  SECTION 11 — CLOSED-TRADE ANALYTICS (R-multiples, streaks, risk-adjusted returns)
+// =====================================================================================
 
-strong_buy  = strong_buy_raw  and trendOkLong  and volOk and cooldownOk and adxOk and mtfOkLong  and inSession and breakerOk and buyScore  >= effMinScore and (not requireDivConfirm or recentBullDiv)
-strong_sell = strong_sell_raw and trendOkShort and volOk and cooldownOk and adxOk and mtfOkShort and inSession and breakerOk and sellScore >= effMinScore and (not requireDivConfirm or recentBearDiv)
+var float rSum        = 0.0
+var float rSumSq      = 0.0
+var int   rCount      = 0
+var int   winCount    = 0
+var int   lossCount   = 0
+var float bestR       = na
+var float worstR      = na
+var int   maxWinStk   = 0
+var int   maxLossStk  = 0
+var int   curStreak   = 0
+var float holdBarsSum = 0.0
 
-longCondition  = strong_buy  and strategy.position_size <= 0
-shortCondition = strong_sell and strategy.position_size >= 0
+if strategy.closedtrades > procTrades
+    for i = procTrades to strategy.closedtrades - 1
+        float pf = strategy.closedtrades.profit(i)
+        float ep = strategy.closedtrades.entry_price(i)
+        float xp = strategy.closedtrades.exit_price(i)
+        float sz = strategy.closedtrades.size(i)
+        int ebar = strategy.closedtrades.entry_bar_index(i)
+        int xbar = strategy.closedtrades.exit_bar_index(i)
+        float dirn = sz >= 0 ? 1.0 : -1.0
+        float rMult = not na(openRiskUnit) and openRiskUnit > 0 and not na(xp) and not na(ep) ? dirn * (xp - ep) / openRiskUnit : 0.0
+        rSum   := rSum + rMult
+        rSumSq := rSumSq + rMult * rMult
+        rCount := rCount + 1
+        bestR  := na(bestR)  ? rMult : math.max(bestR, rMult)
+        worstR := na(worstR) ? rMult : math.min(worstR, rMult)
+        holdBarsSum := holdBarsSum + math.max(xbar - ebar, 0)
+        if pf >= 0
+            winCount := winCount + 1
+            curStreak := curStreak > 0 ? curStreak + 1 : 1
+            if curStreak > maxWinStk
+                maxWinStk := curStreak
+            consecLosses := 0
+        else
+            lossCount := lossCount + 1
+            curStreak := curStreak < 0 ? curStreak - 1 : -1
+            if -curStreak > maxLossStk
+                maxLossStk := -curStreak
+            consecLosses := consecLosses + 1
+            if useLossBreaker and consecLosses >= maxConsecLosses
+                breakerBar := bar_index
+    procTrades := strategy.closedtrades
 
-// ------------------------------------------------------------------------ Risk Sizing -
+breakerOk = not useLossBreaker or na(breakerBar) or (bar_index - breakerBar) >= breakerCoolBars
 
-atrVal = ta.atr(atrLength)
+avgR    = rCount > 0 ? rSum / rCount : 0.0
+varR    = rCount > 1 ? math.max(rSumSq / rCount - avgR * avgR, 0.0) : 0.0
+sdR     = math.sqrt(varR)
+winRate = (winCount + lossCount) > 0 ? 100.0 * winCount / (winCount + lossCount) : 0.0
+profitFactor = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+avgHold = rCount > 0 ? holdBarsSum / rCount : 0.0
+// System Quality Number: expectancy divided by expectancy volatility, scaled by sample.
+sqn = rCount > 1 and sdR > 0 ? (avgR / sdR) * math.sqrt(math.min(rCount, 100)) : 0.0
 
-f_qtyFromRisk(stopDistance) =>
-    riskAmount = strategy.equity * (riskPercent / 100)
-    stopDistance > 0 ? riskAmount / stopDistance : 0.0
+var float retSum   = 0.0
+var float retSumSq = 0.0
+var float negSumSq = 0.0
+var int   retN     = 0
+eqPrev = nz(strategy.equity[1], strategy.equity)
+eqRet  = eqPrev > 0 ? strategy.equity / eqPrev - 1.0 : 0.0
+if bar_index > 0 and strategy.closedtrades > 0
+    retSum   := retSum + eqRet
+    retSumSq := retSumSq + eqRet * eqRet
+    negSumSq := negSumSq + (eqRet < 0 ? eqRet * eqRet : 0.0)
+    retN     := retN + 1
 
-var float stopLevel = na
-var float tpLevel   = na
+tfSec       = timeframe.in_seconds(timeframe.period)
+barsPerYear = tfSec > 0 ? (365.0 * 24.0 * 3600.0) / tfSec : 252.0
+meanRet = retN > 0 ? retSum / retN : 0.0
+varRet  = retN > 1 ? math.max(retSumSq / retN - meanRet * meanRet, 0.0) : 0.0
+sdRet   = math.sqrt(varRet)
+downSd  = retN > 0 ? math.sqrt(negSumSq / retN) : 0.0
+sharpe  = sdRet  > 0 ? meanRet / sdRet  * math.sqrt(barsPerYear) : 0.0
+sortino = downSd > 0 ? meanRet / downSd * math.sqrt(barsPerYear) : 0.0
 
-// ------------------------------------------------------------------------ Order Logic -
+// =====================================================================================
+//  SECTION 12 — FINAL SIGNAL ASSEMBLY
+// =====================================================================================
 
-if enableAutoTrading and longCondition
-    stopDist = atrVal * atrMultSL
-    stopLevel := close - stopDist
-    tpLevel   := close + atrVal * atrMultTP
-    qty = useRiskMgmt ? f_qtyFromRisk(stopDist) : strategy.equity / close
-    strategy.entry("Long", strategy.long, qty=qty, alert_message=longAlertMsg)
-    lastEntryBar := bar_index
+globalOk = inSession and dayOk and dateOk and spreadOk and cooldownOk and breakerOk and
+     dailyLossOk and dailyCountOk and ddOk and equityOk and volRegimeOk and barOk and adxOk and volOk
 
-if enableAutoTrading and shortCondition
-    stopDist = atrVal * atrMultSL
-    stopLevel := close + stopDist
-    tpLevel   := close - atrVal * atrMultTP
-    qty = useRiskMgmt ? f_qtyFromRisk(stopDist) : strategy.equity / close
-    strategy.entry("Short", strategy.short, qty=qty, alert_message=shortAlertMsg)
-    lastEntryBar := bar_index
+longSignal  = allowLongs  and buyRaw  and trendOkLong  and mtfOkLong  and divGateLong  and buyScore  >= effMinScore and globalOk
+shortSignal = allowShorts and sellRaw and trendOkShort and mtfOkShort and divGateShort and sellScore >= effMinScore and globalOk
 
-if enableAutoTrading and useRiskMgmt and strategy.position_size > 0
-    if useTrailStop
-        strategy.exit("Long Exit", from_entry="Long", stop=stopLevel, trail_points=atrVal * atrMultTP / syminfo.mintick, trail_offset=atrVal * trailAtrMult / syminfo.mintick, alert_message=exitAlertMsg)
+longCondition  = longSignal  and strategy.position_size <= 0
+shortCondition = shortSignal and strategy.position_size >= 0
+
+// Diagnostic: why was a raw setup rejected? Shown live on the dashboard.
+rejectReason = not (buyRaw or sellRaw) ? "no setup" :
+     not barOk ? "bar not confirmed" :
+     not dateOk ? "outside date range" :
+     not inSession ? "outside session" :
+     not dayOk ? "weekday blocked" :
+     not ddOk ? "drawdown kill-switch" :
+     not breakerOk ? "loss circuit breaker" :
+     not dailyLossOk ? "daily loss cap" :
+     not dailyCountOk ? "daily trade cap" :
+     not equityOk ? "equity curve below MA" :
+     not volRegimeOk ? "volatility regime" :
+     not adxOk ? "ADX too low" :
+     not volOk ? "volume too thin" :
+     not spreadOk ? "bar range too wide" :
+     not cooldownOk ? "cooldown active" :
+     (buyRaw and not allowLongs) or (sellRaw and not allowShorts) ? "direction disabled" :
+     (buyRaw and not trendOkLong) ? "trend filter (long)" :
+     (sellRaw and not trendOkShort) ? "trend filter (short)" :
+     (buyRaw and not mtfOkLong) ? "HTF disagrees (long)" :
+     (sellRaw and not mtfOkShort) ? "HTF disagrees (short)" :
+     (buyRaw and not divGateLong) ? "no divergence (long)" :
+     (sellRaw and not divGateShort) ? "no divergence (short)" :
+     (buyRaw and buyScore < effMinScore) ? "score " + str.tostring(buyScore) + " < " + str.tostring(effMinScore) :
+     (sellRaw and sellScore < effMinScore) ? "score " + str.tostring(sellScore) + " < " + str.tostring(effMinScore) : "passed"
+
+// =====================================================================================
+//  SECTION 13 — RISK MODEL: STOP DISTANCE AND POSITION SIZE
+// =====================================================================================
+
+swingLowStop  = ta.lowest(low, swingStopLen)
+swingHighStop = ta.highest(high, swingStopLen)
+chandLong     = ta.highest(high, trailLen) - atrVal * trailAtrMult
+chandShort    = ta.lowest(low, trailLen)   + atrVal * trailAtrMult
+
+f_stopDistLong() =>
+    float d = stopMethod == "ATR" ? atrVal * atrMultSL :
+         stopMethod == "Swing Structure" ? math.max(close - swingLowStop, atrVal * 0.5) :
+         stopMethod == "Chandelier" ? math.max(close - chandLong, atrVal * 0.5) :
+         stopMethod == "Percent" ? close * stopPct / 100.0 :
+         math.max(close - nz(stLine, close - atrVal), atrVal * 0.5)
+    math.max((d + stopPadAtr * atrVal) * effRiskScalar, syminfo.mintick * 4)
+
+f_stopDistShort() =>
+    float d = stopMethod == "ATR" ? atrVal * atrMultSL :
+         stopMethod == "Swing Structure" ? math.max(swingHighStop - close, atrVal * 0.5) :
+         stopMethod == "Chandelier" ? math.max(chandShort - close, atrVal * 0.5) :
+         stopMethod == "Percent" ? close * stopPct / 100.0 :
+         math.max(nz(stLine, close + atrVal) - close, atrVal * 0.5)
+    math.max((d + stopPadAtr * atrVal) * effRiskScalar, syminfo.mintick * 4)
+
+f_qty(float stopDist, float px) =>
+    float q = 0.0
+    if sizingMode == "Risk % of Equity"
+        q := stopDist > 0 ? (strategy.equity * riskPercent / 100.0) / stopDist : 0.0
+    else if sizingMode == "Fixed Contracts"
+        q := fixedQty
+    else if sizingMode == "% of Equity"
+        q := px > 0 ? (strategy.equity * eqPct / 100.0) / px : 0.0
     else
-        strategy.exit("Long Exit", from_entry="Long", stop=stopLevel, limit=tpLevel, alert_message=exitAlertMsg)
+        q := atrVal > 0 ? (strategy.equity * volTargetPct / 100.0) / atrVal : 0.0
+    float maxQ = px > 0 ? (strategy.equity * maxLeverage) / px : 0.0
+    q := math.min(q, maxQ)
+    if roundUnits
+        q := math.floor(q)
+    math.max(nz(q, 0.0), 0.0)
 
-if enableAutoTrading and useRiskMgmt and strategy.position_size < 0
-    if useTrailStop
-        strategy.exit("Short Exit", from_entry="Short", stop=stopLevel, trail_points=atrVal * atrMultTP / syminfo.mintick, trail_offset=atrVal * trailAtrMult / syminfo.mintick, alert_message=exitAlertMsg)
+// =====================================================================================
+//  SECTION 14 — ORDER EXECUTION AND ACTIVE POSITION MANAGEMENT
+// =====================================================================================
+
+var float entryPx     = na
+var float riskUnit    = na
+var float curStop     = na
+var float tp1Level    = na
+var float tp2Level    = na
+var int   entryBar    = na
+var bool  beArmed     = false
+var string activeSide = "FLAT"
+
+inLong  = strategy.position_size > 0
+inShort = strategy.position_size < 0
+isFlat  = strategy.position_size == 0
+
+f_json(string act, string side, float px, float qy, float sl, float t1, float t2, int sc) =>
+    str.format('{{"id":"{0}","action":"{1}","side":"{2}","ticker":"{3}","exchange":"{4}","tf":"{5}","price":{6},"qty":{7},"sl":{8},"tp1":{9},"tp2":{10},"score":{11},"regime":"{12}","setup":"{13}","atr":{14},"bar":{15}}}',
+       webhookId, act, side, syminfo.ticker, syminfo.prefix, timeframe.period,
+       str.tostring(px, "#.##########"), str.tostring(qy, "#.##########"),
+       str.tostring(sl, "#.##########"), str.tostring(t1, "#.##########"),
+       str.tostring(t2, "#.##########"), str.tostring(sc), regime, setupType,
+       str.tostring(atrVal, "#.########"), str.tostring(bar_index))
+
+// ------------------------------------------------------------------------ ENTRIES ---
+
+if enableAutoTrade and longCondition
+    float sd = f_stopDistLong()
+    float qty = f_qty(sd, close)
+    if qty > 0
+        entryPx      := close
+        riskUnit     := sd
+        openRiskUnit := sd
+        curStop      := close - sd
+        tp1Level     := close + tp1R * sd
+        tp2Level     := close + tp2R * sd
+        entryBar     := bar_index
+        lastEntryBar := bar_index
+        beArmed      := false
+        activeSide   := "LONG"
+        tradesToday  := tradesToday + 1
+        float lim = useTP2 ? tp2Level : na
+        string msg = useJsonAlerts ? f_json("entry", "long", close, qty, curStop, tp1Level, tp2Level, buyScore) : longAlertMsg
+        strategy.entry("Long", strategy.long, qty = qty, alert_message = msg)
+        if usePartialTP
+            strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, limit = tp1Level, stop = curStop, alert_message = exitAlertMsg)
+            strategy.exit("L-TP2", from_entry = "Long", qty_percent = 100, limit = lim, stop = curStop, alert_message = exitAlertMsg)
+        else
+            strategy.exit("L-Exit", from_entry = "Long", limit = lim, stop = curStop, alert_message = exitAlertMsg)
+        alert(msg, alert.freq_once_per_bar_close)
+
+if enableAutoTrade and shortCondition
+    float sd = f_stopDistShort()
+    float qty = f_qty(sd, close)
+    if qty > 0
+        entryPx      := close
+        riskUnit     := sd
+        openRiskUnit := sd
+        curStop      := close + sd
+        tp1Level     := close - tp1R * sd
+        tp2Level     := close - tp2R * sd
+        entryBar     := bar_index
+        lastEntryBar := bar_index
+        beArmed      := false
+        activeSide   := "SHORT"
+        tradesToday  := tradesToday + 1
+        float lim = useTP2 ? tp2Level : na
+        string msg = useJsonAlerts ? f_json("entry", "short", close, qty, curStop, tp1Level, tp2Level, sellScore) : shortAlertMsg
+        strategy.entry("Short", strategy.short, qty = qty, alert_message = msg)
+        if usePartialTP
+            strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, limit = tp1Level, stop = curStop, alert_message = exitAlertMsg)
+            strategy.exit("S-TP2", from_entry = "Short", qty_percent = 100, limit = lim, stop = curStop, alert_message = exitAlertMsg)
+        else
+            strategy.exit("S-Exit", from_entry = "Short", limit = lim, stop = curStop, alert_message = exitAlertMsg)
+        alert(msg, alert.freq_once_per_bar_close)
+
+// ------------------------------------------------------------- POSITION MANAGEMENT ---
+
+if inLong
+    if not na(strategy.position_avg_price)
+        entryPx := strategy.position_avg_price
+    if na(riskUnit) or riskUnit <= 0
+        riskUnit := f_stopDistLong()
+    if na(curStop) or not inLong[1]
+        curStop := entryPx - riskUnit
+        beArmed := false
+    if useBreakeven and high >= entryPx + beTrigR * riskUnit
+        beArmed := true
+    if beArmed
+        curStop := math.max(curStop, entryPx + beOffsetR * riskUnit)
+    if useTrail and close >= entryPx + trailStartR * riskUnit
+        curStop := math.max(curStop, chandLong)
+    curStop  := math.min(curStop, close - syminfo.mintick)
+    tp1Level := entryPx + tp1R * riskUnit
+    tp2Level := entryPx + tp2R * riskUnit
+    activeSide := "LONG"
+    float lim = useTP2 ? tp2Level : na
+    if usePartialTP
+        strategy.exit("L-TP1", from_entry = "Long", qty_percent = tp1Pct, limit = tp1Level, stop = curStop, alert_message = exitAlertMsg)
+        strategy.exit("L-TP2", from_entry = "Long", qty_percent = 100, limit = lim, stop = curStop, alert_message = exitAlertMsg)
     else
-        strategy.exit("Short Exit", from_entry="Short", stop=stopLevel, limit=tpLevel, alert_message=exitAlertMsg)
+        strategy.exit("L-Exit", from_entry = "Long", limit = lim, stop = curStop, alert_message = exitAlertMsg)
+    if useTimeStop and not na(entryBar) and (bar_index - entryBar) >= timeStopBars
+        strategy.close("Long", comment = "Time Stop", alert_message = exitAlertMsg)
+    if useOppExit and shortSignal
+        strategy.close("Long", comment = "Opposite Signal", alert_message = exitAlertMsg)
 
-// ------------------------------------------------------------------------------- Plots -
+if inShort
+    if not na(strategy.position_avg_price)
+        entryPx := strategy.position_avg_price
+    if na(riskUnit) or riskUnit <= 0
+        riskUnit := f_stopDistShort()
+    if na(curStop) or not inShort[1]
+        curStop := entryPx + riskUnit
+        beArmed := false
+    if useBreakeven and low <= entryPx - beTrigR * riskUnit
+        beArmed := true
+    if beArmed
+        curStop := math.min(curStop, entryPx - beOffsetR * riskUnit)
+    if useTrail and close <= entryPx - trailStartR * riskUnit
+        curStop := math.min(curStop, chandShort)
+    curStop  := math.max(curStop, close + syminfo.mintick)
+    tp1Level := entryPx - tp1R * riskUnit
+    tp2Level := entryPx - tp2R * riskUnit
+    activeSide := "SHORT"
+    float lim = useTP2 ? tp2Level : na
+    if usePartialTP
+        strategy.exit("S-TP1", from_entry = "Short", qty_percent = tp1Pct, limit = tp1Level, stop = curStop, alert_message = exitAlertMsg)
+        strategy.exit("S-TP2", from_entry = "Short", qty_percent = 100, limit = lim, stop = curStop, alert_message = exitAlertMsg)
+    else
+        strategy.exit("S-Exit", from_entry = "Short", limit = lim, stop = curStop, alert_message = exitAlertMsg)
+    if useTimeStop and not na(entryBar) and (bar_index - entryBar) >= timeStopBars
+        strategy.close("Short", comment = "Time Stop", alert_message = exitAlertMsg)
+    if useOppExit and longSignal
+        strategy.close("Short", comment = "Opposite Signal", alert_message = exitAlertMsg)
 
-plot(105, color=color.new(color.white, 100), editable=false, display=display.none)
-plot(-125, color=color.new(color.white, 100), editable=false, display=display.none)
+if isFlat
+    curStop    := na
+    tp1Level   := na
+    tp2Level   := na
+    beArmed    := false
+    activeSide := "FLAT"
 
-plot(rsi, "RSI", color=#7E57C2, linewidth=2)
-plot(bbBasis, "BB Basis", color=color.new(#2962FF, 50))
-p_upper = plot(bbUpper, "BB Upper", color=#F23645)
-p_lower = plot(bbLower, "BB Lower", color=#089981)
-fill(p_upper, p_lower, color=color.new(#2196F3, 90))
+openR = not isFlat and not na(entryPx) and not na(riskUnit) and riskUnit > 0 ?
+     (inLong ? (close - entryPx) / riskUnit : (entryPx - close) / riskUnit) : 0.0
 
-plot(kst, "KST", color=#009688, linewidth=2)
-plot(sig, "KST Signal", color=#F44336, linewidth=1)
-hline(50, "KST Zero", color=color.new(#787B86, 50), linestyle=hline.style_dotted)
+// =====================================================================================
+//  SECTION 15 — VISUAL LAYER
+//  Oscillator pane layout:
+//     Band C : 120 .. 220   KST percentile + signal
+//     Band A :   0 .. 100   Adaptive RSI + Bollinger-on-RSI + confluence score
+//     Band B : -120 .. -20  Stochastic %K / %D
+// =====================================================================================
 
-plot(k, "Stoch %K", color=#2962FF)
-plot(d, "Stoch %D", color=#FF6D00)
-stoch_h0 = hline(80 + stoch_offset, "Stoch Upper", color=#787B86)
-hline(50 + stoch_offset, "Stoch Mid", color=color.new(#787B86, 50), linestyle=hline.style_dotted)
-stoch_h1 = hline(20 + stoch_offset, "Stoch Lower", color=#787B86)
-fill(stoch_h0, stoch_h1, color=color.rgb(33, 150, 243, 90))
+STOCH_OFF = -120
+KST_OFF   = 120
 
-hline(-10, "Divider", color=color.white, linestyle=hline.style_solid)
+kstNorm = ta.percentrank(kstRaw, kstRankLen)
+kstSigN = ta.sma(kstNorm, kstSigLen)
 
-bgcolor(strong_buy  ? color.new(color.green, 60) : bullish_squeeze ? color.new(color.green, 85) : na)
-bgcolor(strong_sell ? color.new(color.red, 60)   : bearish_squeeze ? color.new(color.red, 85)   : na)
+plot(228,  "scale hi", color = color.new(color.white, 100), editable = false, display = display.none)
+plot(-132, "scale lo", color = color.new(color.white, 100), editable = false, display = display.none)
 
-plotshape(strong_buy,  title="Strong Buy",  text="BUY",  style=shape.labelup,   location=location.bottom, color=color.green, textcolor=color.white, size=size.small)
-plotshape(strong_sell, title="Strong Sell", text="SELL", style=shape.labeldown, location=location.top,    color=color.red,   textcolor=color.white, size=size.small)
+scoreDir = buyScore >= sellScore ? buyScore : sellScore
+scoreCol = buyScore >= sellScore ? color.new(color.teal, 80) : color.new(color.maroon, 80)
+plot(scoreDir, "Confluence Score", color = scoreCol, linewidth = 1, style = plot.style_area)
 
-if showScore and strong_buy
-    label.new(bar_index, -140, str.tostring(buyScore) + "/100", color=color.new(color.green, 20), style=label.style_label_up, textcolor=color.white, size=size.tiny)
-if showScore and strong_sell
-    label.new(bar_index, 115, str.tostring(sellScore) + "/100", color=color.new(color.red, 20), style=label.style_label_down, textcolor=color.white, size=size.tiny)
+pRsi   = plot(rsi, "RSI (adaptive)", color = color.new(#7E57C2, 0), linewidth = 2)
+pBasis = plot(bbBasis, "BB Basis", color = color.new(#2962FF, 55))
+pUp    = plot(bbUpper, "BB Upper", color = color.new(#F23645, 20))
+pLo    = plot(bbLower, "BB Lower", color = color.new(#089981, 20))
+fill(pUp, pLo, color = color.new(#2196F3, 92), title = "BB Fill")
 
-plotshape(bullCond ? rsi[lookbackRight] : na, offset=-lookbackRight, title="Bull Divergence", text="Bull", style=shape.labelup,   location=location.absolute, color=color.green, textcolor=color.white, size=size.tiny)
-plotshape(bearCond ? rsi[lookbackRight] : na, offset=-lookbackRight, title="Bear Divergence", text="Bear", style=shape.labeldown, location=location.absolute, color=color.red,   textcolor=color.white, size=size.tiny)
+hline(70, "RSI 70", color = color.new(#787B86, 70), linestyle = hline.style_dotted)
+hline(50, "RSI 50", color = color.new(#787B86, 85), linestyle = hline.style_dotted)
+hline(30, "RSI 30", color = color.new(#787B86, 70), linestyle = hline.style_dotted)
+hline(effMinScore, "Score Threshold", color = color.new(color.orange, 35), linestyle = hline.style_dashed)
 
-// --------------------------------------------------------------------- Price Projection -
-// Linear-regression trend extrapolated forward, with an ATR-scaled uncertainty cone that
-// widens with distance (sqrt-of-time scaling, same logic used for volatility cones).
-// force_overlay=true puts this on the PRICE chart even though this script's pane is the
-// oscillator below. This is a rough visual estimate only — it is not a forecast and will
-// frequently be wrong, especially around regime changes. Do not use it as a signal.
+plot(kstNorm + KST_OFF, "KST (percentile)", color = color.new(#009688, 0), linewidth = 2)
+plot(kstSigN + KST_OFF, "KST Signal", color = color.new(#F44336, 0))
+hline(50 + KST_OFF, "KST Mid", color = color.new(#787B86, 60), linestyle = hline.style_dotted)
 
-var line  projMid   = na
-var line  projUpper = na
-var line  projLower = na
-var label projLabel = na
+plot(rawK + STOCH_OFF, "Stoch %K", color = color.new(#2962FF, 0))
+plot(rawD + STOCH_OFF, "Stoch %D", color = color.new(#FF6D00, 0))
+sH = hline(stochHi + STOCH_OFF, "Stoch Upper", color = color.new(#787B86, 40))
+sL = hline(stochLo + STOCH_OFF, "Stoch Lower", color = color.new(#787B86, 40))
+fill(sH, sL, color = color.rgb(33, 150, 243, 92), title = "Stoch Zone")
+
+hline(110, "Divider Upper", color = color.new(color.gray, 45))
+hline(-10, "Divider Lower", color = color.new(color.gray, 45))
+
+regimeCol = regime == "TREND" ? color.new(color.blue, 93) : regime == "RANGE" ? color.new(color.orange, 93) : color.new(color.gray, 96)
+bgcolor(showZones ? regimeCol : na, title = "Regime Tint")
+bgcolor(showZones and longSignal  ? color.new(color.green, 65) : na, title = "Long Signal Bar")
+bgcolor(showZones and shortSignal ? color.new(color.red, 65)   : na, title = "Short Signal Bar")
+
+plotshape(longSignal,  title = "Long Entry",  text = "LONG",  style = shape.labelup,   location = location.bottom, color = color.new(color.green, 0), textcolor = color.white, size = size.tiny)
+plotshape(shortSignal, title = "Short Entry", text = "SHORT", style = shape.labeldown, location = location.top,    color = color.new(color.red, 0),   textcolor = color.white, size = size.tiny)
+
+plotshape(bullDiv ? rsiPiv : na, offset = -divRight, title = "Bull Divergence",   text = "R", style = shape.labelup,   location = location.absolute, color = color.new(color.green, 25),  textcolor = color.white, size = size.tiny)
+plotshape(bearDiv ? rsiPiv : na, offset = -divRight, title = "Bear Divergence",   text = "R", style = shape.labeldown, location = location.absolute, color = color.new(color.red, 25),    textcolor = color.white, size = size.tiny)
+plotshape(hidBull ? rsiPiv : na, offset = -divRight, title = "Hidden Bullish",    text = "h", style = shape.labelup,   location = location.absolute, color = color.new(color.teal, 45),   textcolor = color.white, size = size.tiny)
+plotshape(hidBear ? rsiPiv : na, offset = -divRight, title = "Hidden Bearish",    text = "h", style = shape.labeldown, location = location.absolute, color = color.new(color.maroon, 45), textcolor = color.white, size = size.tiny)
+
+// ------------------------------------------------------------------ PRICE OVERLAYS ---
+
+plot(showOverlay ? emaTrend : na, "Trend EMA", color = color.new(color.orange, 25), linewidth = 2, force_overlay = true)
+plot(showOverlay ? emaFast : na,  "Fast EMA",  color = color.new(color.aqua, 55), force_overlay = true)
+plot(showOverlay and useSupertrend ? stLine : na, "Supertrend", color = stBull ? color.new(color.green, 30) : color.new(color.red, 30), linewidth = 2, style = plot.style_linebr, force_overlay = true)
+plot(showOverlay and not isFlat ? curStop : na,  "Active Stop", color = color.new(color.red, 0), linewidth = 2, style = plot.style_linebr, force_overlay = true)
+plot(showOverlay and not isFlat ? tp1Level : na, "TP1", color = color.new(color.lime, 20), style = plot.style_linebr, force_overlay = true)
+plot(showOverlay and not isFlat and useTP2 ? tp2Level : na, "TP2", color = color.new(color.green, 30), style = plot.style_linebr, force_overlay = true)
+
+plotshape(showOverlay and longSignal  ? low  : na, title = "Long Marker",  style = shape.triangleup,   location = location.absolute, color = color.new(color.green, 0), size = size.tiny, force_overlay = true)
+plotshape(showOverlay and shortSignal ? high : na, title = "Short Marker", style = shape.triangledown, location = location.absolute, color = color.new(color.red, 0),   size = size.tiny, force_overlay = true)
+plotshape(showOverlay and bosUp   ? low  : na, title = "BOS Up",   style = shape.circle, location = location.absolute, color = color.new(color.lime, 40), size = size.tiny, force_overlay = true)
+plotshape(showOverlay and bosDown ? high : na, title = "BOS Down", style = shape.circle, location = location.absolute, color = color.new(color.red, 40),  size = size.tiny, force_overlay = true)
+
+if showScoreLabels and longSignal
+    label.new(bar_index, low - atrVal * 0.8,
+         str.format("{0}  {1}/100\n{2} · ADX {3}", setupType, str.tostring(buyScore), regime, str.tostring(adxVal, "#.#")),
+         style = label.style_label_up, color = color.new(color.green, 12), textcolor = color.white, size = size.tiny, force_overlay = true)
+
+if showScoreLabels and shortSignal
+    label.new(bar_index, high + atrVal * 0.8,
+         str.format("{0}  {1}/100\n{2} · ADX {3}", setupType, str.tostring(sellScore), regime, str.tostring(adxVal, "#.#")),
+         style = label.style_label_down, color = color.new(color.red, 12), textcolor = color.white, size = size.tiny, force_overlay = true)
+
+// =====================================================================================
+//  SECTION 16 — PROJECTION CONE (context only, never a signal)
+// =====================================================================================
+
+regNow   = ta.linreg(close, projLen, 0)
+regPrev  = ta.linreg(close, projLen, 1)
+regSlope = regNow - regPrev
+corrVal  = ta.correlation(close, bar_index, projLen)
+rSquare  = na(corrVal) ? 0.0 : corrVal * corrVal
+
+var line  projMid = na
+var line  projUp  = na
+var line  projDn  = na
+var label projLbl = na
 
 if showProjection and barstate.islast
-    regNow  = ta.linreg(close, projLen, 0)
-    regPrev = ta.linreg(close, projLen, 1)
-    slope   = regNow - regPrev
-
-    endPrice = close + slope * projBars
-    endBar   = bar_index + projBars
-    coneHalf = atrVal * projConeMult * math.sqrt(projBars)
-
+    float endPx = close + regSlope * projBars
+    int endBar  = bar_index + projBars
+    float cone  = atrVal * projConeMult * math.sqrt(projBars)
     line.delete(projMid)
-    line.delete(projUpper)
-    line.delete(projLower)
-    label.delete(projLabel)
+    line.delete(projUp)
+    line.delete(projDn)
+    label.delete(projLbl)
+    color coneCol = regSlope >= 0 ? color.new(color.lime, 0) : color.new(color.orange, 0)
+    projMid := line.new(bar_index, close, endBar, endPx, xloc.bar_index, extend.none, coneCol, line.style_dashed, 2, force_overlay = true)
+    projUp  := line.new(bar_index, close, endBar, endPx + cone, xloc.bar_index, extend.none, color.new(coneCol, 70), line.style_dotted, 1, force_overlay = true)
+    projDn  := line.new(bar_index, close, endBar, endPx - cone, xloc.bar_index, extend.none, color.new(coneCol, 70), line.style_dotted, 1, force_overlay = true)
+    projLbl := label.new(endBar, endPx,
+         str.format("Projection — context only\nR² {0} · band ±{1} ATR\nNOT a forecast", str.tostring(rSquare, "#.##"), str.tostring(projConeMult * math.sqrt(projBars), "#.##")),
+         style = label.style_label_left, color = color.new(coneCol, 85), textcolor = coneCol, size = size.tiny, force_overlay = true)
 
-    projMid   := line.new(bar_index, close, endBar, endPrice, xloc.bar_index, extend.none, color.new(color.yellow, 0), line.style_dashed, 2, force_overlay=true)
-    projUpper := line.new(bar_index, close, endBar, endPrice + coneHalf, xloc.bar_index, extend.none, color.new(color.yellow, 70), line.style_dotted, 1, force_overlay=true)
-    projLower := line.new(bar_index, close, endBar, endPrice - coneHalf, xloc.bar_index, extend.none, color.new(color.yellow, 70), line.style_dotted, 1, force_overlay=true)
-    projLabel := label.new(endBar, endPrice, "Statistical projection — not a forecast", style=label.style_label_left, color=color.new(color.yellow, 80), textcolor=color.yellow, size=size.tiny, force_overlay=true)
+// =====================================================================================
+//  SECTION 17 — ANALYTICS DASHBOARD
+// =====================================================================================
 
-// ------------------------------------------------------------------------------ Alerts -
+txtCol = darkText ? color.new(color.black, 0) : color.new(color.white, 0)
+hdrBg  = color.new(#1E88E5, 15)
+rowBg  = color.new(color.black, 82)
+rowBg2 = color.new(color.black, 90)
 
-alertcondition(strong_buy,  title="Strong Buy Signal",  message="Aarit 1 Pro: STRONG BUY on {{ticker}} @ {{close}}")
-alertcondition(strong_sell, title="Strong Sell Signal", message="Aarit 1 Pro: STRONG SELL on {{ticker}} @ {{close}}")
+var table dash = table.new(f_dashPos(dashPos), 3, 21, border_width = 1, frame_width = 1, frame_color = color.new(color.gray, 60))
+
+if showDash and barstate.islast
+    tsz = f_txtSize(dashSize)
+    table.clear(dash, 0, 0, 2, 20)
+
+    table.cell(dash, 0, 0, "AARIT 1 PRO X", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+    table.cell(dash, 1, 0, regime, bgcolor = regime == "TREND" ? color.new(color.blue, 25) : regime == "RANGE" ? color.new(color.orange, 25) : color.new(color.gray, 25), text_color = color.white, text_size = tsz)
+    table.cell(dash, 2, 0, volState, bgcolor = volState == "EXTREME" or volState == "DEAD" ? color.new(color.red, 25) : color.new(color.teal, 30), text_color = color.white, text_size = tsz)
+
+    table.cell(dash, 0, 1, "Mode", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 1, tfActive and mrActive ? "Hybrid" : tfActive ? "Trend" : "MeanRev", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 1, preset, bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 2, "Score L / S", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 2, str.tostring(buyScore),  bgcolor = rowBg2, text_color = buyScore  >= effMinScore ? color.lime : txtCol, text_size = tsz)
+    table.cell(dash, 2, 2, str.tostring(sellScore), bgcolor = rowBg2, text_color = sellScore >= effMinScore ? color.red : txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 3, "Threshold / CD", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 3, str.tostring(effMinScore), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 3, str.tostring(effCooldown), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 4, "ADX / ER", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 4, str.tostring(adxVal, "#.#"), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 4, str.tostring(er, "#.##"), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 5, "Chop / ATR%ile", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 5, str.tostring(chopIdx, "#.#"), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 5, str.tostring(atrRank, "#") + "%", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 6, "HTF " + htfRes, bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 6, "RSI " + str.tostring(htfRsi, "#.#"), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 6, htfTrendUp ? "UP" : "DOWN", bgcolor = rowBg2, text_color = htfTrendUp ? color.lime : color.red, text_size = tsz)
+
+    table.cell(dash, 0, 7, "RVOL / MFI", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 7, str.tostring(rvol, "#.##"), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 7, str.tostring(mfiVal, "#.#"), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 8, "POSITION", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+    table.cell(dash, 1, 8, activeSide, bgcolor = hdrBg, text_color = activeSide == "LONG" ? color.lime : activeSide == "SHORT" ? color.red : color.white, text_size = tsz)
+    table.cell(dash, 2, 8, str.tostring(openR, "#.##") + "R", bgcolor = hdrBg, text_color = openR >= 0 ? color.lime : color.red, text_size = tsz)
+
+    table.cell(dash, 0, 9, "Entry / Stop", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 9, isFlat ? "—" : str.tostring(entryPx, format.mintick), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 9, isFlat ? "—" : str.tostring(curStop, format.mintick), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 10, "TP1 / TP2", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 10, isFlat ? "—" : str.tostring(tp1Level, format.mintick), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 10, isFlat or not useTP2 ? "—" : str.tostring(tp2Level, format.mintick), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 11, "PERFORMANCE", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+    table.cell(dash, 1, 11, str.tostring(strategy.closedtrades) + " tr", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+    table.cell(dash, 2, 11, str.tostring(winRate, "#.#") + "% W", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+
+    table.cell(dash, 0, 12, "Net P/L", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 12, str.tostring(strategy.netprofit, "#.##"), bgcolor = rowBg, text_color = strategy.netprofit >= 0 ? color.lime : color.red, text_size = tsz)
+    table.cell(dash, 2, 12, str.tostring(f_div(strategy.netprofit, strategy.initial_capital) * 100.0, "#.#") + "%", bgcolor = rowBg, text_color = strategy.netprofit >= 0 ? color.lime : color.red, text_size = tsz)
+
+    table.cell(dash, 0, 13, "PF / Expectancy", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 13, na(profitFactor) ? "—" : str.tostring(profitFactor, "#.##"), bgcolor = rowBg2, text_color = na(profitFactor) or profitFactor >= 1 ? color.lime : color.red, text_size = tsz)
+    table.cell(dash, 2, 13, str.tostring(avgR, "#.##") + "R", bgcolor = rowBg2, text_color = avgR >= 0 ? color.lime : color.red, text_size = tsz)
+
+    table.cell(dash, 0, 14, "Sharpe / Sortino", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 14, str.tostring(sharpe, "#.##"), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 14, str.tostring(sortino, "#.##"), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 15, "SQN / MaxDD", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 15, str.tostring(sqn, "#.##"), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 15, str.tostring(ddPct, "#.#") + "%", bgcolor = rowBg2, text_color = ddPct > maxDDPct * 0.7 ? color.red : txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 16, "Best / Worst R", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 16, na(bestR) ? "—" : str.tostring(bestR, "#.##"), bgcolor = rowBg, text_color = color.lime, text_size = tsz)
+    table.cell(dash, 2, 16, na(worstR) ? "—" : str.tostring(worstR, "#.##"), bgcolor = rowBg, text_color = color.red, text_size = tsz)
+
+    table.cell(dash, 0, 17, "Streak W / L", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 17, str.tostring(maxWinStk), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 17, str.tostring(maxLossStk), bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 18, "Day P/L / Trades", bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 18, str.tostring(dailyPnlPct, "#.##") + "%", bgcolor = rowBg, text_color = dailyPnlPct >= 0 ? color.lime : color.red, text_size = tsz)
+    table.cell(dash, 2, 18, str.tostring(tradesToday), bgcolor = rowBg, text_color = txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 19, "Avg Hold / Loss Run", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 1, 19, str.tostring(avgHold, "#") + "b", bgcolor = rowBg2, text_color = txtCol, text_size = tsz)
+    table.cell(dash, 2, 19, str.tostring(consecLosses), bgcolor = rowBg2, text_color = consecLosses >= maxConsecLosses ? color.red : txtCol, text_size = tsz)
+
+    table.cell(dash, 0, 20, "STATUS", bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+    table.cell(dash, 1, 20, rejectReason, bgcolor = hdrBg, text_color = rejectReason == "passed" ? color.lime : color.new(color.yellow, 0), text_size = tsz)
+    table.cell(dash, 2, 20, setupType, bgcolor = hdrBg, text_color = color.white, text_size = tsz)
+
+// ------------------------------------------------------------- Filter status panel ---
+
+var table gates = table.new(position.bottom_left, 4, 4, border_width = 1, frame_width = 1, frame_color = color.new(color.gray, 70))
+
+if showFilterPanel and barstate.islast
+    table.clear(gates, 0, 0, 3, 3)
+    table.cell(gates, 0, 0, "Trend " + f_light(trendOkLong or trendOkShort), text_color = f_lightCol(trendOkLong or trendOkShort), bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 1, 0, "HTF "   + f_light(mtfOkLong or mtfOkShort),     text_color = f_lightCol(mtfOkLong or mtfOkShort),     bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 2, 0, "ADX "   + f_light(adxOk),                       text_color = f_lightCol(adxOk),                       bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 3, 0, "Vol "   + f_light(volOk),                       text_color = f_lightCol(volOk),                       bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 0, 1, "Regime "+ f_light(volRegimeOk),                 text_color = f_lightCol(volRegimeOk),                 bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 1, 1, "Sess "  + f_light(inSession and dayOk),         text_color = f_lightCol(inSession and dayOk),         bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 2, 1, "Cool "  + f_light(cooldownOk),                  text_color = f_lightCol(cooldownOk),                  bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 3, 1, "Break " + f_light(breakerOk),                   text_color = f_lightCol(breakerOk),                   bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 0, 2, "DayLoss"+ f_light(dailyLossOk),                 text_color = f_lightCol(dailyLossOk),                 bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 1, 2, "MaxDD " + f_light(ddOk),                        text_color = f_lightCol(ddOk),                        bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 2, 2, "Equity "+ f_light(equityOk),                    text_color = f_lightCol(equityOk),                    bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 3, 2, "Bar "   + f_light(spreadOk and barOk),          text_color = f_lightCol(spreadOk and barOk),          bgcolor = rowBg, text_size = size.tiny)
+    table.cell(gates, 0, 3, "Div "   + f_light(divGateLong or divGateShort), text_color = f_lightCol(divGateLong or divGateShort), bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 1, 3, "Struct " + (structBull ? "▲" : structBear ? "▼" : "—"), text_color = structBull ? color.lime : structBear ? color.red : color.gray, bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 2, 3, "DI/ST " + (diBull ? "▲" : "▼") + (stBull ? "▲" : "▼"), text_color = txtCol, bgcolor = rowBg2, text_size = size.tiny)
+    table.cell(gates, 3, 3, "R² " + str.tostring(rSquare, "#.##"), text_color = txtCol, bgcolor = rowBg2, text_size = size.tiny)
+
+// =====================================================================================
+//  SECTION 18 — ALERTS
+// =====================================================================================
+
+alertcondition(longSignal,  title = "① Long Entry",  message = "Aarit1-ProX LONG {{ticker}} @ {{close}}")
+alertcondition(shortSignal, title = "② Short Entry", message = "Aarit1-ProX SHORT {{ticker}} @ {{close}}")
+alertcondition(bullDiv,     title = "③ Bullish Divergence", message = "Aarit1-ProX bullish RSI divergence on {{ticker}}")
+alertcondition(bearDiv,     title = "④ Bearish Divergence", message = "Aarit1-ProX bearish RSI divergence on {{ticker}}")
+alertcondition(ta.change(strategy.closedtrades) != 0, title = "⑤ Trade Closed", message = "Aarit1-ProX closed a trade on {{ticker}}")
+alertcondition(not breakerOk, title = "⑥ Circuit Breaker Tripped", message = "Aarit1-ProX circuit breaker active on {{ticker}}")
+alertcondition(not ddOk,      title = "⑦ Drawdown Kill-Switch",    message = "Aarit1-ProX drawdown limit hit on {{ticker}}")
