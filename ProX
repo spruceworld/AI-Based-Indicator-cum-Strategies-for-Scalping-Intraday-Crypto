@@ -3,6 +3,7 @@
 //  AARIT 1 PRO X  —  ADAPTIVE MULTI-CONFLUENCE QUANT ENGINE
 //  Pine Script v6 | Strategy | Non-repainting | Webhook-ready
 //  -----------------------------------------------------------------------------------
+//verified on MES crypto and EMA
 //  Six independent analytical layers feed one weighted confluence score:
 //    1. Oscillator stack — adaptive RSI + Bollinger-on-RSI, KST momentum, Stochastic
 //    2. Trend layer      — EMA ribbon, Supertrend, VWAP, linear-regression slope
