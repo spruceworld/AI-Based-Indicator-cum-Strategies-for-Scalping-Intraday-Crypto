@@ -255,6 +255,7 @@ startDate = input.time(timestamp("01 Jan 2018 00:00 +0000"), "From", group = G_T
 endDate   = input.time(timestamp("01 Jan 2099 00:00 +0000"), "To", group = G_TIME)
 
 // ------------------------------------------------------------ Dashboard & Visuals -
+//-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
 showDash    = input.bool(true, "Show Analytics Dashboard", group = G_UI)
 dashPos     = input.string("Top Right", "Dashboard Position", options = ["Top Right", "Middle Right", "Bottom Right", "Top Left", "Bottom Left"], group = G_UI)
